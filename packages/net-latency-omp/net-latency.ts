@@ -1,14 +1,23 @@
-// net-latency-omp — gateway + internet RTT as a colorful widget above the editor.
+// net-latency-omp — gateway + internet RTT as a one-row widget above the editor.
 //
-// Same visual vocabulary as kajeagentspi/omp-throughput: theme colors,
-// block sparklines, live gauges. Two legs, one row each:
-//   gw  ▕████▏   4ms  · local wifi leg
-//   net ▕██▏     13ms · isp leg
-// + history sparkline when slow polls accumulate.
+// REFERENCE (2026-11-06, full story in the blog post):
+// An evening diagnosing WiFi jitter (gateway 4→75ms, TCP keepalive timeouts)
+// taught us the footer `setStatus` path truncates off in narrow Tern panes
+// (it hid agent-afk too — surface fault, not extension fault). So this uses
+// `setWidget aboveEditor`, the strip that always renders.
 //
-// Polls every 10s: one ping to the default gateway, one to 1.1.1.1.
-// Widget (not footer): setStatus hook line truncates off in narrow Tern panes.
-
+// Visual vocabulary borrowed from kajeagentspi/omp-throughput: theme.fg
+// colors, ▕███▏ gauges, ▁▂▃▄▅▆▇█ sparklines. Two legs, one row:
+//   net ▕████▏ 4/13   (gw ms / net ms; gauge tracks the worse leg)
+// Thresholds: gw ok≤20 slow≤50; net ok≤50 slow≤150.
+//
+// Gotchas baked in (don't regress):
+// - Tern's bundled PATH lacks /sbin → absolute paths (/sbin/route, /sbin/ping).
+// - `route` output has leading spaces → awk must print $2, not $1.
+// - Extensions load once per process → kill the pane, don't just resume.
+// - Polls every 10s, one ping per leg, 2–4s budgets. History arrays kept
+//   (sparklines dropped from render to save 24 cells, data still collected).
+// - Status key `aaa-net` sorts first if anyone reverts to setStatus.
 
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { execFile } from "child_process";
