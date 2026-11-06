@@ -16,7 +16,7 @@ import { promisify } from "util";
 
 const execFileAsync = promisify(execFile);
 
-const STATUS_KEY = "net-latency";
+const STATUS_KEY = "aaa-net";
 const NET_HOST = "1.1.1.1";
 const POLL_MS = 10_000;
 
@@ -42,7 +42,6 @@ async function gateway(): Promise<string | undefined> {
 	// empty output when no default exists, which would mask the fallback.
 	const mac = await run("sh", ["-c", "route -n get default 2>/dev/null | awk '/gateway:/{print $2}'"], 3000);
 	const gwMac = mac?.trim();
-	if (gwMac) return gwMac;
 	const lin = await run("sh", ["-c", "ip route show default 2>/dev/null | awk '{print $3}' | head -1"], 3000);
 	const gwLin = lin?.trim();
 	return gwLin ? gwLin : undefined;
@@ -50,10 +49,10 @@ async function gateway(): Promise<string | undefined> {
 
 function render(ctx: ExtensionContext, gwMs: string | undefined, netMs: string | undefined): void {
 	let text: string;
-	if (gwMs === undefined && netMs === undefined) text = "net off";
-	else if (gwMs === undefined) text = `gw off / net ${netMs}ms`;
-	else if (netMs === undefined) text = `gw ${gwMs}ms / net off`;
-	else text = `gw ${gwMs}ms / net ${netMs}ms`;
+	if (gwMs === undefined && netMs === undefined) text = "n--";
+	else if (gwMs === undefined) text = `n${netMs}`;
+	else if (netMs === undefined) text = `g${gwMs}/n--`;
+	else text = `g${gwMs}/n${netMs}`;
 	ctx.ui.setStatus(STATUS_KEY, text);
 }
 
