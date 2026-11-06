@@ -38,11 +38,11 @@ async function run(cmd: string, args: string[], timeoutMs: number): Promise<stri
 }
 
 async function gateway(): Promise<string | undefined> {
-	// macOS first (route), Linux fallback (ip). Split: `route` exits 0 with
-	// empty output when no default exists, which would mask the fallback.
-	const mac = await run("sh", ["-c", "route -n get default 2>/dev/null | awk '/gateway:/{print $2}'"], 3000);
+	// Absolute paths: extension host env (Tern PTY) may lack /sbin on PATH.
+	const mac = await run("/bin/sh", ["-c", "/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/gateway:/{print $2}'"], 3000);
 	const gwMac = mac?.trim();
-	const lin = await run("sh", ["-c", "ip route show default 2>/dev/null | awk '{print $3}' | head -1"], 3000);
+	if (gwMac) return gwMac;
+	const lin = await run("/bin/sh", ["-c", "/sbin/ip route show default 2>/dev/null | /usr/bin/awk '{print $3}' | /usr/bin/head -1"], 3000);
 	const gwLin = lin?.trim();
 	return gwLin ? gwLin : undefined;
 }
@@ -64,9 +64,9 @@ async function poll(ctx: ExtensionContext): Promise<void> {
 		render(ctx, undefined, undefined);
 		return;
 	}
-	const gwOut = await run("ping", ["-c", "1", "-t", "2", gw], 4000);
+	const gwOut = await run("/sbin/ping", ["-c", "1", "-t", "2", gw], 4000);
 	const gwMs = gwOut !== undefined ? parseMs(gwOut) : undefined;
-	const netOut = await run("ping", ["-c", "1", "-t", "2", NET_HOST], 4000);
+	const netOut = await run("/sbin/ping", ["-c", "1", "-t", "2", NET_HOST], 4000);
 	const netMs = netOut !== undefined ? parseMs(netOut) : undefined;
 	render(ctx, gwMs, netMs);
 }
