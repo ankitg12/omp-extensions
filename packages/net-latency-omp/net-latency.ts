@@ -49,11 +49,13 @@ async function gateway(): Promise<string | undefined> {
 
 function render(ctx: ExtensionContext, gwMs: string | undefined, netMs: string | undefined): void {
 	let text: string;
-	if (gwMs === undefined && netMs === undefined) text = "n--";
-	else if (gwMs === undefined) text = `n${netMs}`;
-	else if (netMs === undefined) text = `g${gwMs}/n--`;
-	else text = `g${gwMs}/n${netMs}`;
-	ctx.ui.setStatus(STATUS_KEY, text);
+	if (gwMs === undefined && netMs === undefined) text = "net off — no route";
+	else if (gwMs === undefined) text = `net ${netMs}ms · gw unreachable (wifi?)`;
+	else if (netMs === undefined) text = `gw ${gwMs}ms · net unreachable (isp?)`;
+	else text = `gw ${gwMs}ms · net ${netMs}ms`;
+	// Widget, not footer: renders above the editor at message width.
+	// setStatus hook line truncates off in narrow Tern panes (also hides AFK).
+	ctx.ui.setWidget(STATUS_KEY, [text], { placement: "aboveEditor" });
 }
 
 async function poll(ctx: ExtensionContext): Promise<void> {
