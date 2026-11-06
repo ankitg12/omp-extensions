@@ -38,10 +38,14 @@ async function run(cmd: string, args: string[], timeoutMs: number): Promise<stri
 }
 
 async function gateway(): Promise<string | undefined> {
-	// macOS: route -n get default. Linux fallback: ip route.
-	const out = await run("sh", ["-c", "route -n get default 2>/dev/null | awk '/gateway:/{print $2}' || ip route show default 2>/dev/null | awk '{print $3}' | head -1"], 3000);
-	const gw = out?.trim();
-	return gw ? gw : undefined;
+	// macOS first (route), Linux fallback (ip). Split: `route` exits 0 with
+	// empty output when no default exists, which would mask the fallback.
+	const mac = await run("sh", ["-c", "route -n get default 2>/dev/null | awk '/gateway:/{print $2}'"], 3000);
+	const gwMac = mac?.trim();
+	if (gwMac) return gwMac;
+	const lin = await run("sh", ["-c", "ip route show default 2>/dev/null | awk '{print $3}' | head -1"], 3000);
+	const gwLin = lin?.trim();
+	return gwLin ? gwLin : undefined;
 }
 
 function render(ctx: ExtensionContext, gwMs: string | undefined, netMs: string | undefined): void {
