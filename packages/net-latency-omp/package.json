@@ -1,0 +1,31 @@
+{
+	"name": "@ankitg12/net-latency",
+	"version": "0.1.0",
+	"description": "Gateway + internet RTT in the OMP footer — separates WiFi fault from ISP fault",
+	"license": "MIT",
+	"author": "Ankit Gaur",
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"extension",
+		"net",
+		"latency",
+		"status"
+	],
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/ankitg12/omp-extensions-public",
+		"directory": "packages/net-latency-omp"
+	},
+	"pi": {
+		"extensions": ["./net-latency.ts"]
+	},
+	"scripts": {
+		"typecheck": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"@oh-my-pi/pi-coding-agent": "^18.12.6",
+		"@types/bun": "^1.3.14",
+		"typescript": "^7.0.0"
+	}
+}
