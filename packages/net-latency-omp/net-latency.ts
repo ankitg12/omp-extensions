@@ -98,18 +98,13 @@ async function gateway(): Promise<string | undefined> {
 
 function render(ctx: ExtensionContext, gwMs: number | undefined, netMs: number | undefined): void {
 	const theme = ctx.ui.theme;
-	const sep = theme.fg("dim", "·");
-	const gwGauge = renderGauge(theme, gwMs, GW_SLOW_MS * 2);
-	const netGauge = renderGauge(theme, netMs, NET_SLOW_MS * 2);
-	const gwText = latencyColor(theme, gwMs, GW_OK_MS, GW_SLOW_MS, formatMs(gwMs).padStart(6));
-	const netText = latencyColor(theme, netMs, NET_OK_MS, NET_SLOW_MS, formatMs(netMs).padStart(6));
-	const gwSpark = renderSparkline(theme, gwHist, GW_OK_MS, GW_SLOW_MS);
-	const netSpark = renderSparkline(theme, netHist, NET_OK_MS, NET_SLOW_MS);
-	const lines = [
-		`${theme.fg("accent", "net")} ${sep} ${theme.fg("dim", "gw")} ${gwGauge} ${gwText} ${gwSpark}`,
-		`${theme.fg("dim", "   ")} ${sep} ${theme.fg("dim", "net")} ${netGauge} ${netText} ${netSpark}`,
-	];
-	ctx.ui.setWidget(STATUS_KEY, lines, { placement: "aboveEditor" });
+	// One row. Gauge shows the worse leg; text shows both. Sparklines dropped — 24 cells saved.
+	const worst = Math.max(gwMs ?? Infinity, netMs ?? Infinity);
+	const gauge = renderGauge(theme, worst === Infinity ? undefined : worst, NET_SLOW_MS * 2);
+	const gwText = latencyColor(theme, gwMs, GW_OK_MS, GW_SLOW_MS, formatMs(gwMs));
+	const netText = latencyColor(theme, netMs, NET_OK_MS, NET_SLOW_MS, formatMs(netMs));
+	const sep = theme.fg("dim", "/");
+	ctx.ui.setWidget(STATUS_KEY, [`${theme.fg("accent", "net")} ${gauge} ${gwText}${sep}${netText}`], { placement: "aboveEditor" });
 }
 
 async function poll(ctx: ExtensionContext): Promise<void> {
