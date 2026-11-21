@@ -182,6 +182,17 @@ so they survive resume and follow branch switches:
 
 A new goal text (compared case- and space-insensitively) resets both counters.
 
+`stall_streak` is derived from the wire itself, with no tool round trips: it counts
+consecutive assistant messages at the branch end killed by either OMP stream watchdog
+(mid-stream idle or pre-first-event timeout). Pair it with `stall-auto-retry-omp`,
+which retries same-model stalls via `session_stop`; a rule on the streak escalates:
+
+```yaml
+  - name: stall-escalate
+    when: 'stall_streak >= 4'   # stall-auto-retry handled 1-3 same-model
+    use: '@glm'                  # fresh retry budget: stall-auto-retry resets on model switch
+```
+
 ```yaml
   - name: stuck-escalate
     when: '(blocked_streak >= 3 || attempts_on_goal >= 6) && !model.startsWith("anthropic/claude-opus")'

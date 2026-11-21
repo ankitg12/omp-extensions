@@ -1,4 +1,5 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import governor, {
 	decide,
 	ENTRY_TYPE,
 	AGGRESSIVE_EPOCH_SHAPE,
+	stallStreak,
 	loadConfig,
 	prunableTokens,
 	restoreState,
@@ -705,5 +707,32 @@ describe("loadConfig", () => {
 			writeFileSync(p, `afterCompaction: ${value}\n`);
 			expect(() => loadConfig(p)).toThrow(/afterCompaction.*non-empty/);
 		}
+	});
+});
+
+describe("stallStreak", () => {
+	const stall = (errorMessage: string) => ({ role: "assistant", stopReason: "error", errorMessage }) as never as AgentMessage;
+	const ok = { role: "assistant", stopReason: "stop" } as never as AgentMessage;
+	const user = { role: "user" } as never as AgentMessage;
+
+	test("counts trailing idle and first-event watchdog kills", () => {
+		const wire = [user, ok, stall("OpenAI responses stream stalled while waiting for the next event"), stall("OpenAI responses stream timed out while waiting for the first event")] as never as AgentMessage[];
+		expect(stallStreak(wire)).toBe(2);
+	});
+
+	test("a successful assistant message or user entry breaks the streak", () => {
+		const a = [user, stall("OpenAI responses stream stalled while waiting for the next event"), ok] as never as AgentMessage[];
+		expect(stallStreak(a)).toBe(0);
+		const b = [stall("OpenAI responses stream stalled while waiting for the next event"), user] as never as AgentMessage[];
+		expect(stallStreak(b)).toBe(0);
+	});
+
+	test("non-stall provider errors do not count", () => {
+		const wire = [stall("OpenAI responses stream stalled while waiting for the next event"), stall("HTTP 500 Internal Server Error")] as never as AgentMessage[];
+		expect(stallStreak(wire)).toBe(0);
+	});
+
+	test("empty wire is zero", () => {
+		expect(stallStreak([])).toBe(0);
 	});
 });

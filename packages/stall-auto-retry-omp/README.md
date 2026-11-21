@@ -22,6 +22,12 @@ for stall-killed settles, up to 10 per stall saga.
 
 ## Behavior
 
+- Stall settle → continuation turn with resume context; counter per session.
+- Any non-stall settle resets the counter (user stops are never continued).
+- A model switch resets the counter too: paired with session-governor's
+  `stall_streak` rule, the replacement model gets a fresh retry budget.
+- Past `maxAutoRetries`, hands back to the user with a UI warning.
+
 ## Config
 
 `~/.omp/agent/stall-auto-retry.json` (all keys optional):

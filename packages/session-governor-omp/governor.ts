@@ -96,6 +96,26 @@ type EvalCtx = Pick<ExtensionContext, "model" | "models" | "getContextUsage" | "
 	sessionManager: Pick<ExtensionContext["sessionManager"], "getBranch" | "getEntries">;
 };
 
+/** Both OMP stream watchdog abort messages: mid-stream idle and pre-first-event. */
+export const STREAM_STALL_RE = /stream (stalled|timed out) while waiting for the (next|first) event/i;
+
+/** Consecutive stall-killed assistant messages at the end of the wire. Any successful
+ *  response or non-stall entry breaks the streak. Paired with stall-auto-retry-omp:
+ *  it retries same-model stalls; a CEL rule on stall_streak escalates to another model. */
+export function stallStreak(messages: AgentMessage[]): number {
+	let streak = 0;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (m.role !== "assistant") break;
+		if (m.stopReason === "error" && typeof m.errorMessage === "string" && STREAM_STALL_RE.test(m.errorMessage)) {
+			streak++;
+		} else {
+			break;
+		}
+	}
+	return streak;
+}
+
 export default function sessionGovernorExtension(pi: ExtensionAPI): void {
 	const env = createEnvironment();
 	const configPath = process.env.OMP_GOVERNOR_CONFIG || DEFAULT_CONFIG_PATH;
@@ -201,6 +221,7 @@ export default function sessionGovernorExtension(pi: ExtensionAPI): void {
 			model: modelKey(model),
 			agent: ctx.agent?.kind ?? "main",
 			afk,
+			stall_streak: BigInt(stallStreak(wire)),
 		};
 	}
 

@@ -90,6 +90,7 @@ export default function stallAutoRetry(pi: ExtensionAPI): void {
   if (!cfg.enabled) return;
 
   const attempts = new Map<string, number>();
+  const lastModel = new Map<string, string>();
 
   pi.on("session_stop", (event, ctx) => {
     const session = event.session_id ?? "default";
@@ -97,6 +98,13 @@ export default function stallAutoRetry(pi: ExtensionAPI): void {
     if (kind === null) {
       if (attempts.delete(session)) log(`${session}: saga reset (non-stall settle)`);
       return undefined;
+    }
+    // A model switch (e.g. session-governor stall-escalate rule) means the failing
+    // model was retired: the replacement deserves a fresh retry budget.
+    const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown";
+    if (lastModel.get(session) !== model) {
+      lastModel.set(session, model);
+      if (attempts.delete(session)) log(`${session}: saga reset (model switch to ${model})`);
     }
     const used = (attempts.get(session) ?? 0) + 1;
     if (used > cfg.maxAutoRetries) {

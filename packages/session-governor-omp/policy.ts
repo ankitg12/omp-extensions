@@ -22,6 +22,7 @@ export interface RuleVars {
 	prunable: bigint;
 	shakeable: bigint;
 	blocked_streak: bigint;
+	stall_streak: bigint;
 	attempts_on_goal: bigint;
 	quiet_tool_calls: bigint;
 	turns_since_suggestion: bigint;
