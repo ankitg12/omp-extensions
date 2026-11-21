@@ -17,6 +17,20 @@ for stall-killed settles, up to 10 per stall saga.
 
 ## Behavior
 
+## Config
+
+`~/.omp/agent/stall-auto-retry.json` (all keys optional):
+
+```json
+{ "enabled": true, "maxAutoRetries": 10 }
+```
+
+## Log
+
+Every load, stall detection, continuation, reset, and cap event appends to
+`~/.omp/logs/stall-auto-retry.log` — including a `loaded` line at session
+start, which proves the extension is active.
+
 - Stall-only: matches assistant messages with `stopReason: "error"` and
   `/stream stall/i` in the error text.
 - User-initiated stops (Escape, `stopReason: "aborted"` with no provider
