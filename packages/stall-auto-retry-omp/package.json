@@ -1,0 +1,10 @@
+{
+  "name": "@ankitg12/stall-auto-retry-omp",
+  "version": "0.1.0",
+  "description": "Auto-continue turns killed by provider stream stalls, past OMP's built-in cap of 3",
+  "license": "MIT",
+  "author": "Ankit Gaur",
+  "type": "module",
+  "main": "index.ts",
+  "pi": { "extensions": ["./index.ts"] }
+}
