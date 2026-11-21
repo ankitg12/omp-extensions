@@ -23,7 +23,10 @@ import { join } from "node:path";
  * Log: ~/.omp/logs/stall-auto-retry.log
  */
 
-const STALL_RE = /stream stall/i;
+// Covers BOTH watchdog aborts (openai-responses.ts):
+// idle:  "… stream stalled while waiting for the next event"   (≈ line 1055)
+// first: "… stream timed out while waiting for the first event" (FIRST_EVENT_TIMEOUT_MESSAGE)
+const STALL_RE = /stream (stalled|timed out) while waiting for the (next|first) event/i;
 const CONFIG_PATH = join(homedir(), ".omp", "agent", "stall-auto-retry.json");
 const LOG_PATH = join(homedir(), ".omp", "logs", "stall-auto-retry.log");
 
@@ -60,17 +63,25 @@ type AssistantLike = {
   errorMessage?: unknown;
 };
 
-function isStallKill(message: unknown): boolean {
-  if (typeof message !== "object" || message === null) return false;
+function stallKind(message: unknown): "idle" | "first-event" | null {
+  if (typeof message !== "object" || message === null) return null;
   const m = message as AssistantLike;
-  if (m.role !== "assistant") return false;
-  if (m.stopReason !== "error") return false;
-  return typeof m.errorMessage === "string" && STALL_RE.test(m.errorMessage);
+  if (m.role !== "assistant") return null;
+  if (m.stopReason !== "error") return null;
+  if (typeof m.errorMessage !== "string" || !STALL_RE.test(m.errorMessage)) return null;
+  return /first event/i.test(m.errorMessage) ? "first-event" : "idle";
 }
 
-const RESUME_CONTEXT =
-  "The previous assistant turn ended because the provider stream stalled " +
-  "(no stream events arrived before the idle timeout). Resume the turn from " +
+// Same recovery for both watchdog aborts; the kind only tunes the diagnosis.
+// idle stalls point at the network (retry same model); repeated first-event
+// stalls point at the provider/model (escalate: switch model).
+const RESUME_CONTEXT_IDLE =
+  "The previous assistant turn ended because the provider stream went silent " +
+  "mid-response (idle timeout). Resume the turn from " +
+  "where it stopped; do not repeat tool calls that already returned results.";
+const RESUME_CONTEXT_FIRST_EVENT =
+  "The previous assistant turn ended because the provider produced no first " +
+  "event within the first-event timeout. Resume the turn from " +
   "where it stopped; do not repeat tool calls that already returned results.";
 
 export default function stallAutoRetry(pi: ExtensionAPI): void {
@@ -82,7 +93,8 @@ export default function stallAutoRetry(pi: ExtensionAPI): void {
 
   pi.on("session_stop", (event, ctx) => {
     const session = event.session_id ?? "default";
-    if (!isStallKill(event.last_assistant_message)) {
+    const kind = stallKind(event.last_assistant_message);
+    if (kind === null) {
       if (attempts.delete(session)) log(`${session}: saga reset (non-stall settle)`);
       return undefined;
     }
@@ -101,10 +113,10 @@ export default function stallAutoRetry(pi: ExtensionAPI): void {
       return undefined;
     }
     attempts.set(session, used);
-    log(`${session}: stall detected, requesting continuation ${used}/${cfg.maxAutoRetries}`);
+    log(`${session}: ${kind} stall detected, requesting continuation ${used}/${cfg.maxAutoRetries}`);
     return {
       continue: true,
-      additionalContext: `${RESUME_CONTEXT} (automatic stall recovery ${used}/${cfg.maxAutoRetries}).`,
+      additionalContext: `${kind === "first-event" ? RESUME_CONTEXT_FIRST_EVENT : RESUME_CONTEXT_IDLE} (automatic stall recovery ${used}/${cfg.maxAutoRetries}).`,
     };
   });
 }

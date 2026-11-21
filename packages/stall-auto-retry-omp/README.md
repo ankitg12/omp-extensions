@@ -1,6 +1,6 @@
 # stall-auto-retry-omp
 
-Auto-continue turns killed by provider stream stalls, past OMP's built-in cap.
+Auto-continue turns killed by either stream watchdog abort, past OMP's built-in cap.
 
 ## Why
 
@@ -10,6 +10,11 @@ the turn — but stops after `STREAM_STALL_CONTINUE_MAX_RETRIES` (3, hard-coded
 in `packages/coding-agent/src/session/turn-recovery.ts` of `can1357/oh-my-pi`
 v19.0.1). The fourth consecutive stall lands as a red "Request failed" box
 with a manual Retry button.
+
+Both watchdog kills are covered: idle stalls ("stream stalled while waiting
+for the next event") and failed-to-start streams ("stream timed out while
+waiting for the first event", `providers.streamFirstEventTimeoutSeconds`).
+Same retry policy for both; the log labels which kind fired.
 
 No `retry.*` setting reroutes stall aborts into the provider retry chain, so
 this extension hooks `session_stop` and keeps requesting continuation turns
