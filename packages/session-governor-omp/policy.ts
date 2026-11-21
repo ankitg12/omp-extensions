@@ -99,6 +99,7 @@ export const VARIABLES: ReadonlyArray<[keyof RuleVars, string, string]> = [
 		"Tokens OMP's aggressive /shake would free now (OMP's own region finder + tokenizer; same number as shake-meter)",
 	],
 	["blocked_streak", "int", "Agent `progress` reports of `blocked` in a row (reset by progress/done)"],
+	["stall_streak", "int", "Consecutive stream-watchdog kills at the branch end (idle or first-event); pairs with stall-auto-retry-omp"],
 	["attempts_on_goal", "int", "Agent `progress` reports since the last `done`, any status"],
 	["quiet_tool_calls", "int", "Tool calls since the last non-empty assistant text in this run or a suggestion"],
 	["turns_since_suggestion", "int", "User prompts since any suggestion last fired (all prompts if none)"],
