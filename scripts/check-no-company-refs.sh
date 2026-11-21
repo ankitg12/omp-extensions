@@ -8,9 +8,9 @@ PATTERN='\bAMD\b|Advanced Micro Devices|@amd\.com|AMD Gateway'
 fail=0
 while IFS= read -r file; do
   [ -z "$file" ] && continue
-  if git diff --cached -- "$file" | grep -n -i -E "$PATTERN" | grep -q "^+[^+].*"; then
+  if git diff --cached -- "$file" | grep -i -E "$PATTERN" | grep -q "^+[^+]"; then
     echo "BLOCKED: company reference in staged changes: $file" >&2
-    git diff --cached -- "$file" | grep -n -i -E "$PATTERN" | grep "^+[^+]" | head -5 >&2
+    git diff --cached -- "$file" | grep -i -E "$PATTERN" | grep "^+[^+]" | head -5 >&2
     fail=1
   fi
 done < <(git diff --cached --name-only --diff-filter=ACM)
