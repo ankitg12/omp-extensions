@@ -17,15 +17,17 @@ afterEach(() => {
 	globalThis.setInterval = realSetInterval;
 });
 
-function load(): { handlers: Record<string, Handler[]>; armed: () => number; inputHooks: () => number } {
+function load(): { handlers: Record<string, Handler[]>; armed: () => number; inputHooks: () => number; commands: Record<string, { handler: Handler }>; messages: string[] } {
 	const handlers: Record<string, Handler[]> = {};
+	const commands: Record<string, { handler: Handler }> = {};
+	const messages: string[] = [];
 	const pi = {
 		setLabel: () => undefined,
 		on: (event: string, handler: Handler) => {
 			handlers[event] = [...(handlers[event] ?? []), handler];
 		},
-		registerCommand: () => undefined,
-		sendUserMessage: () => undefined,
+		registerCommand: (name: string, command: { handler: Handler }) => { commands[name] = command; },
+		sendUserMessage: (message: string) => { messages.push(message); },
 		events: { emit: () => undefined, on: () => undefined },
 	};
 	agentAfk(pi as never);
@@ -43,12 +45,23 @@ function load(): { handlers: Record<string, Handler[]>; armed: () => number; inp
 			},
 		}),
 	];
-	return { handlers, armed: () => count, inputHooks: () => hooks };
+	return { handlers, armed: () => count, inputHooks: () => hooks, commands, messages };
 }
 
 function ctx(kind: "main" | "sub", handlers: Record<string, Handler[]>): unknown {
 	return { agent: { kind, depth: kind === "main" ? 0 : 1 }, hasUI: kind === "main", ui: handlers.__ui?.[0]?.({}, {}) };
 }
+
+ test("AFK prompt uses the current goals command", async () => {
+	const { commands, messages } = load();
+	await commands.afk.handler("", {
+		sessionManager: { getLeafId: () => "test-session" },
+		ui: { setStatus: () => undefined, notify: () => undefined },
+	});
+	expect(messages).toHaveLength(1);
+	expect(messages[0]).toContain("Run `goals`");
+	expect(messages[0]).not.toContain("logseq-goals.py");
+});
 
 test("subagent session arms no AFK detection", async () => {
 	const { handlers, armed, inputHooks } = load();
