@@ -191,6 +191,17 @@ describe("fast-model predictor helpers", () => {
 		expect(loadConfig(cfgPath)).toEqual({});
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
+
+	test("buildConversationTail includes latest compaction summary and post-compaction turns", () => {
+		const tail = buildConversationTail([
+			{ type: "message", message: { role: "user", content: "old pre-compaction turn" } },
+			{ type: "compaction", id: "cmp-1", summary: "Goal: ship feature X. Next: run tests." },
+			{ type: "message", message: { role: "assistant", content: "Tests are green." } },
+		]);
+		expect(tail).toContain("Compacted session summary:\nGoal: ship feature X. Next: run tests.");
+		expect(tail).toContain("Assistant: Tests are green.");
+		expect(tail).not.toContain("old pre-compaction turn");
+	});
 });
 
 describe("composerPredictionMulti askDialog & session resume flow", () => {
@@ -295,6 +306,32 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 		// Switching to an empty session clears widget
 		entries = [];
 		events.get("session_switch")?.({ reason: "new" }, ctx);
+		expect(widgetLines).toBeUndefined();
+
+		// Compaction restores saved suggestions widget and Esc dismisses even with composer text
+		entries = [
+			{ type: "message", id: "m-1", message: { role: "assistant", content: "Done." } },
+			{
+				type: "custom",
+				customType: CUSTOM_ENTRY_TYPE,
+				data: { choices: ["verify deploy", "write changelog"], model: "fast-mini" },
+			},
+			{ type: "compaction", id: "cmp-2", summary: "Completed deploy prep." },
+		];
+		events.get("session_compact")?.({}, ctx);
+		expect(widgetLines?.[0]).toContain("Suggestions (2) via fast-mini");
+
+		editorText = "draft in progress";
+		expect(keyHandler?.({ id: "escape", kind: "press" })).toBe(true);
+		expect(widgetLines).toBeUndefined();
+
+		// auto_compaction_end (non-aborted) also restores widget
+		events.get("auto_compaction_end")?.({ aborted: false, willRetry: false }, ctx);
+		expect(widgetLines?.[0]).toContain("Suggestions (2) via fast-mini");
+
+		// Aborted auto_compaction_end does not re-show dismissed widget
+		expect(keyHandler?.({ id: "escape", kind: "press" })).toBe(true);
+		events.get("auto_compaction_end")?.({ aborted: true, willRetry: false }, ctx);
 		expect(widgetLines).toBeUndefined();
 	});
 });

@@ -10,9 +10,11 @@ export const CUSTOM_ENTRY_TYPE = "composer-prediction-multi";
 
 export interface SessionEntryLike {
 	readonly type?: string;
+	readonly id?: string;
 	readonly purpose?: string;
 	readonly stopReason?: string;
 	readonly customType?: string;
+	readonly summary?: string;
 	readonly data?: { readonly choices?: readonly string[]; readonly model?: string };
 	readonly completion?: { readonly reply?: string };
 	readonly message?: { readonly role?: string; readonly content?: unknown };

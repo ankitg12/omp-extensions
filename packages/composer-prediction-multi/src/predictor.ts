@@ -93,11 +93,26 @@ function extractMessageText(content: unknown): string {
 	return parts.join("\n").trim();
 }
 
-/** Build a compact tail of the last few user/assistant turns for fast, low-cost prediction. */
+const MAX_COMPACTION_SUMMARY_CHARS = 2_500;
+
+/** Build a compact tail of recent turns (and any latest compaction summary) for fast prediction. */
 export function buildConversationTail(entries: readonly SessionEntryLike[]): string {
 	const turns: string[] = [];
-	for (let i = entries.length - 1; i >= 0 && turns.length < MAX_TAIL_MESSAGES; i--) {
+	let compactionSummary: string | undefined;
+	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
+		if (entry?.type === "compaction" && !compactionSummary && typeof entry.summary === "string") {
+			const trimmed = entry.summary.trim();
+			if (trimmed) {
+				compactionSummary =
+					trimmed.length > MAX_COMPACTION_SUMMARY_CHARS
+						? `${trimmed.slice(0, MAX_COMPACTION_SUMMARY_CHARS)}…`
+						: trimmed;
+			}
+			// Compaction marks the context boundary; keep messages collected after it.
+			break;
+		}
+		if (turns.length >= MAX_TAIL_MESSAGES) continue;
 		if (entry?.type !== "message") continue;
 		const role = entry.message?.role;
 		if (role !== "user" && role !== "assistant") continue;
@@ -107,6 +122,9 @@ export function buildConversationTail(entries: readonly SessionEntryLike[]): str
 		turns.push(`${role === "user" ? "User" : "Assistant"}: ${clipped}`);
 	}
 	turns.reverse();
+	if (compactionSummary) {
+		turns.unshift(`Compacted session summary:\n${compactionSummary}`);
+	}
 	let joined = turns.join("\n\n");
 	if (joined.length > MAX_TAIL_CHARS) {
 		joined = joined.slice(joined.length - MAX_TAIL_CHARS);

@@ -28,10 +28,62 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	let pickerOpen = false;
 	let widgetVisible = false;
 	let pendingPredictionAbort: AbortController | undefined;
+	let lastPredictedAnchor: string | undefined;
 
 	const cancelPendingPrediction = (): void => {
 		pendingPredictionAbort?.abort();
 		pendingPredictionAbort = undefined;
+	};
+
+	const predictionAnchorKey = (entries: readonly SessionEntryLike[]): string => {
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry?.type === "message" || entry?.type === "compaction") {
+				return `${entry.type}:${entry.id ?? i}`;
+			}
+		}
+		return "empty";
+	};
+
+	const triggerFastPrediction = (
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry">,
+	): void => {
+		if (!ctx.hasUI) return;
+		const modelSpec = getConfiguredModelSpec();
+		if (!modelSpec) return;
+
+		const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
+		const anchor = predictionAnchorKey(entries);
+		if (anchor === lastPredictedAnchor) return;
+		lastPredictedAnchor = anchor;
+
+		cancelPendingPrediction();
+		const controller = new AbortController();
+		pendingPredictionAbort = controller;
+		const registry = ctx.modelRegistry as unknown as ModelRegistryLike;
+
+		void fetchFastPredictions(registry, modelSpec, entries, controller.signal)
+			.then(result => {
+				if (controller.signal.aborted || !result || result.choices.length === 0) return;
+				pi.appendEntry(CUSTOM_ENTRY_TYPE, { choices: result.choices, model: result.modelLabel });
+				showSuggestionsWidget(ctx, result.choices, result.modelLabel);
+			})
+			.catch(() => {
+				if (lastPredictedAnchor === anchor) lastPredictedAnchor = undefined;
+			})
+			.finally(() => {
+				if (pendingPredictionAbort === controller) pendingPredictionAbort = undefined;
+			});
+	};
+
+	const handlePostCompaction = (
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry" | "isIdle">,
+	): void => {
+		const saved = getPredictionSet(ctx);
+		showSuggestionsWidget(ctx, saved.choices, saved.sourceModel);
+		if (typeof ctx.isIdle !== "function" || ctx.isIdle()) {
+			triggerFastPrediction(ctx);
+		}
 	};
 
 	const getPredictionSet = (ctx: Pick<ExtensionContext, "sessionManager">): PredictionSet => {
@@ -131,7 +183,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 					return true;
 				}
 			}
-			if (key.id === "escape" && widgetVisible && !ctx.ui.getEditorText()) {
+			if (key.id === "escape" && widgetVisible) {
 				hideWidget(ctx);
 				return true;
 			}
@@ -142,11 +194,28 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		lastPredictedAnchor = undefined;
 		attachComposer(ctx);
 	});
 
 	pi.on("session_switch", (_event, ctx) => {
+		lastPredictedAnchor = undefined;
 		attachComposer(ctx);
+	});
+
+	pi.on("session_tree", (_event, ctx) => {
+		lastPredictedAnchor = undefined;
+		const saved = getPredictionSet(ctx);
+		showSuggestionsWidget(ctx, saved.choices, saved.sourceModel);
+	});
+
+	pi.on("session_compact", (_event, ctx) => {
+		handlePostCompaction(ctx);
+	});
+
+	pi.on("auto_compaction_end", (event, ctx) => {
+		if (event.aborted || event.willRetry) return;
+		handlePostCompaction(ctx);
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
@@ -155,28 +224,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
-		if (!ctx.hasUI) return;
-		const modelSpec = getConfiguredModelSpec();
-		if (!modelSpec) return;
-
-		cancelPendingPrediction();
-		const controller = new AbortController();
-		pendingPredictionAbort = controller;
-		const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
-		const registry = ctx.modelRegistry as unknown as ModelRegistryLike;
-
-		void fetchFastPredictions(registry, modelSpec, entries, controller.signal)
-			.then(result => {
-				if (controller.signal.aborted || !result || result.choices.length === 0) return;
-				pi.appendEntry(CUSTOM_ENTRY_TYPE, { choices: result.choices, model: result.modelLabel });
-				showSuggestionsWidget(ctx, result.choices, result.modelLabel);
-			})
-			.catch(() => {
-				// Best-effort background prediction; ignore aborts and transient errors.
-			})
-			.finally(() => {
-				if (pendingPredictionAbort === controller) pendingPredictionAbort = undefined;
-			});
+		triggerFastPrediction(ctx);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
