@@ -18,6 +18,7 @@ import composerPredictionMulti, { ALL_KEY, PICK_KEY } from "../src/index";
 import {
 	buildConversationTail,
 	buildPredictionRequest,
+	defaultConfigPath,
 	extractReplyTextFromResponse,
 	loadConfig,
 	resolvePredictionModel,
@@ -169,6 +170,15 @@ describe("fast-model predictor helpers", () => {
 				content: [{ type: "text", text: "x\ny" }],
 			}),
 		).toBe("x\ny");
+	});
+
+	test("defaultConfigPath follows XDG Base Directory Specification", () => {
+		expect(defaultConfigPath({ XDG_CONFIG_HOME: "/tmp/custom-xdg" })).toBe(
+			"/tmp/custom-xdg/omp/composer-prediction-multi.json",
+		);
+		expect(defaultConfigPath({})).toBe(
+			path.join(os.homedir(), ".config", "omp", "composer-prediction-multi.json"),
+		);
 	});
 
 	test("loadConfig and saveConfig round-trip cleanly", () => {

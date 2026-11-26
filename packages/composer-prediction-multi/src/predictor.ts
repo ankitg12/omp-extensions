@@ -33,8 +33,9 @@ export interface ModelRegistryLike {
 	getApiKey(model: RegistryModelLike): Promise<string | undefined>;
 }
 
-export function defaultConfigPath(): string {
-	return path.join(os.homedir(), ".omp", "agent", "composer-prediction-multi.json");
+export function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+	const xdgConfigHome = env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), ".config");
+	return path.join(xdgConfigHome, "omp", "composer-prediction-multi.json");
 }
 
 export function loadConfig(configPath = defaultConfigPath()): ExtensionConfig {

@@ -10,6 +10,6 @@ OMP 19.2.1+ extension that adds:
 - **`Alt+S`** / **`/pp`**: opens the same checkbox dialog anytime.
 - **`Alt+E`** / **`/pa`**: inserts all current suggestions as a numbered list into the composer.
 - **`Esc`** (on empty composer): dismisses the suggestions widget.
-- **`/pm [model|off]`**: interactively pick (or set by name) an optional fast model for predictions (persisted in `~/.omp/agent/composer-prediction-multi.json`, or overridden via `OMP_PREDICTION_MODEL`), or `/pm off` to use OMP's built-in predictions.
+- **`/pm [model|off]`**: interactively pick (or set by name) an optional fast model for predictions (persisted in `$XDG_CONFIG_HOME/omp/composer-prediction-multi.json`, defaulting to `~/.config/omp/composer-prediction-multi.json`, or overridden via `OMP_PREDICTION_MODEL`), or `/pm off` to use OMP's built-in predictions.
 
 When using OMP's built-in predictions, set `composer.predictions: true` and `composer.predictionAlternatives: true` in `~/.omp/agent/config.yml`. When using `/pm <fast-model>`, you may disable `composer.predictions: false` in `config.yml` to avoid duplicate calls.
