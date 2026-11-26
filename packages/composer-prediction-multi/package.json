@@ -1,0 +1,11 @@
+{
+  "name": "@ankitg12/composer-prediction-multi",
+  "version": "0.1.0",
+  "description": "Multi-select and combine OMP composer prediction alternatives into one prompt",
+  "license": "MIT",
+  "author": "Ankit Gaur",
+  "keywords": ["pi-package", "pi-extension"],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  }
+}

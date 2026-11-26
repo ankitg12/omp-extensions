@@ -1,0 +1,151 @@
+const SKIP_REPLY = "NO_PREDICTION";
+const MAX_PREDICTION_LENGTH = 500;
+const MAX_PREDICTION_CHOICES = 4;
+const LIST_MARKER = /^\s*(?:[-*•]|\d{1,2}[.)])\s+/;
+const WRAPPING_QUOTES = /^(?:"([^"]*)"|'([^']*)'|`([^`]*)`)$/;
+const NON_WORD = /[^\p{L}\p{N}]+/gu;
+
+export const WIDGET_KEY = "composer-prediction-multi-suggestions";
+export const CUSTOM_ENTRY_TYPE = "composer-prediction-multi";
+
+export interface SessionEntryLike {
+	readonly type?: string;
+	readonly purpose?: string;
+	readonly stopReason?: string;
+	readonly customType?: string;
+	readonly data?: { readonly choices?: readonly string[]; readonly model?: string };
+	readonly completion?: { readonly reply?: string };
+	readonly message?: { readonly role?: string; readonly content?: unknown };
+}
+
+export interface PredictionSet {
+	readonly choices: string[];
+	readonly sourceModel?: string;
+}
+
+/** Normalize a single prediction line, returning undefined if unusable or skipped. */
+export function parseSinglePrediction(raw: string): string | undefined {
+	let text = raw.replace(/\s+/g, " ").trim();
+	const quoted = WRAPPING_QUOTES.exec(text);
+	if (quoted) text = (quoted[1] ?? quoted[2] ?? quoted[3] ?? "").trim();
+	if (!text || text.includes(SKIP_REPLY) || text.length > MAX_PREDICTION_LENGTH) return undefined;
+	return text;
+}
+
+/** Parse a composer-prediction reply into up to 4 distinct choices (matching OMP's own parser). */
+export function parsePredictionChoices(reply: string, max = MAX_PREDICTION_CHOICES): string[] {
+	const lines = reply
+		.split(/\r?\n/)
+		.map(raw => raw.replace(LIST_MARKER, ""))
+		.filter(line => line.trim());
+	const choices: string[] = [];
+	const seen = new Set<string>();
+	for (const [i, line] of lines.entries()) {
+		if (choices.length === max) break;
+		if (choices.length === 0 && line.includes(SKIP_REPLY)) return [];
+		const text = parseSinglePrediction(line);
+		if (!text) continue;
+		if (i === 0 && i < lines.length - 1 && text.endsWith(":")) continue;
+		const key = text.toLowerCase().replace(NON_WORD, " ").trim() || text;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		choices.push(text);
+	}
+	return choices;
+}
+
+/**
+ * Extract the latest valid predictions for the current turn from session entries
+ * (supports both custom-model entries and OMP built-in model_usage entries).
+ */
+export function extractLatestPredictions(entries: readonly SessionEntryLike[]): PredictionSet {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (!entry) continue;
+		if (entry.type === "message" && entry.message?.role === "user") {
+			return { choices: [] };
+		}
+		if (
+			entry.type === "custom" &&
+			entry.customType === CUSTOM_ENTRY_TYPE &&
+			Array.isArray(entry.data?.choices)
+		) {
+			const choices = entry.data.choices.filter((c): c is string => typeof c === "string" && c.trim().length > 0);
+			if (choices.length > 0) return { choices, sourceModel: entry.data.model };
+		}
+		if (
+			entry.type === "model_usage" &&
+			entry.purpose === "composer-prediction" &&
+			entry.stopReason === "stop" &&
+			typeof entry.completion?.reply === "string"
+		) {
+			const choices = parsePredictionChoices(entry.completion.reply);
+			if (choices.length > 0) return { choices };
+		}
+	}
+	return { choices: [] };
+}
+
+export function selectAllOptionLabel(count: number): string {
+	return `Select all (${count})`;
+}
+
+/** Resolve checkbox dialog results, expanding the "Select all" sentinel if chosen. */
+export function resolvePickedPredictions(
+	choices: readonly string[],
+	selectedOptions: readonly string[],
+	customInput?: string,
+	note?: string,
+): string[] {
+	const selectAllLabel = selectAllOptionLabel(choices.length);
+	const picked: string[] = selectedOptions.includes(selectAllLabel)
+		? [...choices]
+		: selectedOptions.filter(opt => opt !== selectAllLabel);
+
+	const appendUnique = (extra?: string): void => {
+		const trimmed = extra?.trim();
+		if (trimmed && !picked.includes(trimmed)) picked.push(trimmed);
+	};
+	appendUnique(customInput);
+	appendUnique(note);
+	return picked;
+}
+
+/** Format one or more selected prompts into a numbered list (single item stays plain). */
+export function formatCombinedPrompts(items: readonly string[]): string {
+	const cleaned = items.map(item => item.trim()).filter(Boolean);
+	if (cleaned.length === 0) return "";
+	if (cleaned.length === 1) return cleaned[0]!;
+	return cleaned.map((item, idx) => `${idx + 1}. ${item}`).join("\n");
+}
+
+/** Merge picked predictions into the composer without losing unrelated typed draft text. */
+export function mergeIntoComposer(
+	currentDraft: string,
+	allChoices: readonly string[],
+	picked: readonly string[],
+): string {
+	const trimmed = currentDraft.trim();
+	const combined = formatCombinedPrompts(picked);
+	if (!combined) return currentDraft;
+	if (!trimmed || allChoices.includes(trimmed)) return combined;
+	return `${trimmed}\n\n${combined}`;
+}
+
+/** Render a compact above-editor widget showing suggestions (resumed or fast-model). */
+export function renderSuggestionsWidget(
+	choices: readonly string[],
+	sourceModel?: string,
+): string[] | undefined {
+	if (choices.length === 0) return undefined;
+	const via = sourceModel ? ` via ${sourceModel}` : "";
+	const lines: string[] = [
+		`Suggestions (${choices.length})${via}  [Tab/Alt+S checkboxes · Alt+E insert all · Esc dismiss]`,
+	];
+	for (let i = 0; i < choices.length; i++) {
+		const singleLine = choices[i]!.replace(/\s+/g, " ");
+		const preview = singleLine.length > 96 ? `${singleLine.slice(0, 95)}…` : singleLine;
+		lines.push(`  ${i + 1}. ${preview}`);
+	}
+	return lines;
+}

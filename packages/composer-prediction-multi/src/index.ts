@@ -1,0 +1,248 @@
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import {
+	CUSTOM_ENTRY_TYPE,
+	extractLatestPredictions,
+	mergeIntoComposer,
+	type PredictionSet,
+	renderSuggestionsWidget,
+	resolvePickedPredictions,
+	type SessionEntryLike,
+	selectAllOptionLabel,
+	WIDGET_KEY,
+} from "./helpers";
+import {
+	fetchFastPredictions,
+	getConfiguredModelSpec,
+	type ModelRegistryLike,
+	resolvePredictionModel,
+	saveConfig,
+} from "./predictor";
+
+export const PICK_KEY = "alt+s";
+export const ALL_KEY = "alt+e";
+
+export default function composerPredictionMulti(pi: ExtensionAPI): void {
+	pi.setLabel("composer-prediction-multi");
+
+	let removeKeyHandler: (() => void) | undefined;
+	let pickerOpen = false;
+	let widgetVisible = false;
+	let pendingPredictionAbort: AbortController | undefined;
+
+	const cancelPendingPrediction = (): void => {
+		pendingPredictionAbort?.abort();
+		pendingPredictionAbort = undefined;
+	};
+
+	const getPredictionSet = (ctx: Pick<ExtensionContext, "sessionManager">): PredictionSet => {
+		const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
+		return extractLatestPredictions(entries);
+	};
+
+	const hideWidget = (ctx: Pick<ExtensionContext, "hasUI" | "ui">): void => {
+		if (!widgetVisible) return;
+		widgetVisible = false;
+		if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
+	};
+
+	const showSuggestionsWidget = (
+		ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+		choices: readonly string[],
+		sourceModel?: string,
+	): void => {
+		if (!ctx.hasUI) return;
+		const lines = renderSuggestionsWidget(choices, sourceModel);
+		widgetVisible = Boolean(lines);
+		ctx.ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
+	};
+
+	const openCheckboxPicker = async (
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager">,
+	): Promise<void> => {
+		if (!ctx.hasUI || pickerOpen) return;
+		const { choices } = getPredictionSet(ctx);
+		if (choices.length === 0) {
+			ctx.ui.notify("No composer predictions available for the current turn.", "info");
+			return;
+		}
+		hideWidget(ctx);
+		if (choices.length === 1 || !ctx.ui.askDialog) {
+			ctx.ui.setEditorText(mergeIntoComposer(ctx.ui.getEditorText(), choices, choices));
+			return;
+		}
+
+		pickerOpen = true;
+		try {
+			const res = await ctx.ui.askDialog([
+				{
+					id: "predictions",
+					header: "Next prompt",
+					question: "Select one or more suggested prompts (Space to toggle, Enter to insert):",
+					multi: true,
+					options: [
+						{ label: selectAllOptionLabel(choices.length), description: "Include every suggestion below" },
+						...choices.map(choice => ({ label: choice })),
+					],
+				},
+			]);
+			if (!res || res.kind !== "submit") return;
+			const answer = res.results[0];
+			if (!answer) return;
+
+			const picked = resolvePickedPredictions(choices, answer.selectedOptions, answer.customInput, answer.note);
+			if (picked.length === 0) return;
+
+			ctx.ui.setEditorText(mergeIntoComposer(ctx.ui.getEditorText(), choices, picked));
+		} finally {
+			pickerOpen = false;
+		}
+	};
+
+	const insertAll = (ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager">): void => {
+		if (!ctx.hasUI) return;
+		const { choices } = getPredictionSet(ctx);
+		if (choices.length === 0) {
+			ctx.ui.notify("No composer predictions available for the current turn.", "info");
+			return;
+		}
+		hideWidget(ctx);
+		ctx.ui.setEditorText(mergeIntoComposer(ctx.ui.getEditorText(), choices, choices));
+	};
+
+	const attachComposer = (ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager">): void => {
+		cancelPendingPrediction();
+		if (!ctx.hasUI) return;
+		removeKeyHandler?.();
+		removeKeyHandler = ctx.ui.composer.addKeyHandler(key => {
+			if (key.kind === "release") return false;
+			if (key.id === PICK_KEY) {
+				void openCheckboxPicker(ctx);
+				return true;
+			}
+			if (key.id === ALL_KEY) {
+				insertAll(ctx);
+				return true;
+			}
+			if (key.id === "tab") {
+				const draft = ctx.ui.getEditorText();
+				const { choices } = getPredictionSet(ctx);
+				if (choices.length >= 2 && (choices.includes(draft) || (widgetVisible && draft === ""))) {
+					void openCheckboxPicker(ctx);
+					return true;
+				}
+			}
+			if (key.id === "escape" && widgetVisible && !ctx.ui.getEditorText()) {
+				hideWidget(ctx);
+				return true;
+			}
+			return false;
+		});
+		const saved = getPredictionSet(ctx);
+		showSuggestionsWidget(ctx, saved.choices, saved.sourceModel);
+	};
+
+	pi.on("session_start", (_event, ctx) => {
+		attachComposer(ctx);
+	});
+
+	pi.on("session_switch", (_event, ctx) => {
+		attachComposer(ctx);
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		cancelPendingPrediction();
+		hideWidget(ctx);
+	});
+
+	pi.on("agent_end", (_event, ctx) => {
+		if (!ctx.hasUI) return;
+		const modelSpec = getConfiguredModelSpec();
+		if (!modelSpec) return;
+
+		cancelPendingPrediction();
+		const controller = new AbortController();
+		pendingPredictionAbort = controller;
+		const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
+		const registry = ctx.modelRegistry as unknown as ModelRegistryLike;
+
+		void fetchFastPredictions(registry, modelSpec, entries, controller.signal)
+			.then(result => {
+				if (controller.signal.aborted || !result || result.choices.length === 0) return;
+				pi.appendEntry(CUSTOM_ENTRY_TYPE, { choices: result.choices, model: result.modelLabel });
+				showSuggestionsWidget(ctx, result.choices, result.modelLabel);
+			})
+			.catch(() => {
+				// Best-effort background prediction; ignore aborts and transient errors.
+			})
+			.finally(() => {
+				if (pendingPredictionAbort === controller) pendingPredictionAbort = undefined;
+			});
+	});
+
+	pi.on("session_shutdown", (_event, ctx) => {
+		cancelPendingPrediction();
+		removeKeyHandler?.();
+		removeKeyHandler = undefined;
+		hideWidget(ctx);
+	});
+
+	pi.registerCommand("pp", {
+		description: "Pick multiple composer predictions with checkboxes (Space to toggle)",
+		handler: async (_args, ctx) => {
+			await openCheckboxPicker(ctx);
+		},
+	});
+
+	pi.registerCommand("pa", {
+		description: "Insert all current composer predictions as a numbered list",
+		handler: async (_args, ctx) => {
+			insertAll(ctx);
+		},
+	});
+
+	pi.registerCommand("pm", {
+		description: "Configure optional fast prediction model (/pm <model|off>)",
+		handler: async (args, ctx) => {
+			const arg = args.trim();
+			const registry = ctx.modelRegistry as unknown as ModelRegistryLike;
+			const available = registry.getAvailable();
+
+			if (arg.toLowerCase() === "off") {
+				saveConfig({});
+				cancelPendingPrediction();
+				ctx.ui.notify("Custom prediction model disabled (using OMP built-in predictions).", "info");
+				return;
+			}
+
+			if (arg) {
+				const matched = resolvePredictionModel(available, arg);
+				if (!matched) {
+					ctx.ui.notify(`Model "${arg}" not found in available models.`, "warning");
+					return;
+				}
+				const spec = `${matched.provider}/${matched.id}`;
+				saveConfig({ model: spec });
+				ctx.ui.notify(`Prediction model set to ${spec} (persisted).`, "info");
+				return;
+			}
+
+			if (!ctx.hasUI) return;
+			const current = getConfiguredModelSpec();
+			const offLabel = "off — use OMP built-in predictions";
+			const modelLabels = available.map(m => `${m.provider}/${m.id}`);
+			const picked = await ctx.ui.select(
+				`Prediction model (current: ${current ?? "built-in"})`,
+				[offLabel, ...modelLabels],
+			);
+			if (!picked) return;
+			if (picked === offLabel) {
+				saveConfig({});
+				cancelPendingPrediction();
+				ctx.ui.notify("Custom prediction model disabled (using OMP built-in predictions).", "info");
+			} else {
+				saveConfig({ model: picked });
+				ctx.ui.notify(`Prediction model set to ${picked} (persisted).`, "info");
+			}
+		},
+	});
+}

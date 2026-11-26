@@ -1,0 +1,290 @@
+import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	CUSTOM_ENTRY_TYPE,
+	extractLatestPredictions,
+	formatCombinedPrompts,
+	mergeIntoComposer,
+	parsePredictionChoices,
+	renderSuggestionsWidget,
+	resolvePickedPredictions,
+	type SessionEntryLike,
+	selectAllOptionLabel,
+	WIDGET_KEY,
+} from "../src/helpers";
+import composerPredictionMulti, { ALL_KEY, PICK_KEY } from "../src/index";
+import {
+	buildConversationTail,
+	buildPredictionRequest,
+	extractReplyTextFromResponse,
+	loadConfig,
+	resolvePredictionModel,
+	saveConfig,
+} from "../src/predictor";
+
+describe("prediction parsing, select-all, and session extraction", () => {
+	test("parsePredictionChoices strips list markers, quotes, preamble, and deduplicates", () => {
+		const reply = [
+			"Here are some options:",
+			'1. "add this 15s timeout finding to issue 16287"',
+			"- commit and push composer-prediction-multi",
+			"2. Commit and push composer-prediction-multi!",
+			"3. build a separate fast-model prediction extension",
+		].join("\n");
+		expect(parsePredictionChoices(reply)).toEqual([
+			"add this 15s timeout finding to issue 16287",
+			"commit and push composer-prediction-multi",
+			"build a separate fast-model prediction extension",
+		]);
+	});
+
+	test("parsePredictionChoices returns empty on NO_PREDICTION", () => {
+		expect(parsePredictionChoices("NO_PREDICTION")).toEqual([]);
+	});
+
+	test("extractLatestPredictions reads both built-in model_usage and custom entries, ignoring stale turns", () => {
+		const builtIn: SessionEntryLike[] = [
+			{ type: "message", message: { role: "user" } },
+			{ type: "message", message: { role: "assistant" } },
+			{
+				type: "model_usage",
+				purpose: "composer-prediction",
+				stopReason: "stop",
+				completion: { reply: "task one\ntask two" },
+			},
+		];
+		expect(extractLatestPredictions(builtIn)).toEqual({ choices: ["task one", "task two"] });
+
+		const withCustom: SessionEntryLike[] = [
+			...builtIn,
+			{
+				type: "custom",
+				customType: CUSTOM_ENTRY_TYPE,
+				data: { choices: ["fast one", "fast two"], model: "fast-mini" },
+			},
+		];
+		expect(extractLatestPredictions(withCustom)).toEqual({
+			choices: ["fast one", "fast two"],
+			sourceModel: "fast-mini",
+		});
+
+		const stale: SessionEntryLike[] = [
+			...withCustom,
+			{ type: "message", message: { role: "user" } },
+		];
+		expect(extractLatestPredictions(stale)).toEqual({ choices: [] });
+	});
+
+	test("resolvePickedPredictions expands Select all sentinel and deduplicates custom input", () => {
+		const choices = ["task one", "task two", "task three"];
+		expect(resolvePickedPredictions(choices, [selectAllOptionLabel(3)])).toEqual(choices);
+		expect(resolvePickedPredictions(choices, [selectAllOptionLabel(3), "task one"], "extra note")).toEqual([
+			"task one",
+			"task two",
+			"task three",
+			"extra note",
+		]);
+		expect(resolvePickedPredictions(choices, ["task two"])).toEqual(["task two"]);
+	});
+
+	test("mergeIntoComposer and renderSuggestionsWidget format cleanly", () => {
+		const choices = ["task one", "task two"];
+		expect(mergeIntoComposer("", choices, choices)).toBe("1. task one\n2. task two");
+		expect(mergeIntoComposer("task one", choices, choices)).toBe("1. task one\n2. task two");
+		expect(mergeIntoComposer("also:", choices, choices)).toBe("also:\n\n1. task one\n2. task two");
+		expect(formatCombinedPrompts(["only one"])).toBe("only one");
+
+		const lines = renderSuggestionsWidget(choices, "fast-mini");
+		expect(lines?.[0]).toContain("Suggestions (2) via fast-mini");
+		expect(lines?.[1]).toBe("  1. task one");
+	});
+});
+
+describe("fast-model predictor helpers", () => {
+	test("buildConversationTail extracts compact user/assistant text turns", () => {
+		const entries: SessionEntryLike[] = [
+			{ type: "message", message: { role: "user", content: "first question" } },
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "first answer" }],
+				},
+			},
+		];
+		expect(buildConversationTail(entries)).toBe("User: first question\n\nAssistant: first answer");
+	});
+
+	test("resolvePredictionModel matches provider/id, id, and substring", () => {
+		const models = [
+			{ id: "fast-mini", provider: "openai", api: "openai-responses", baseUrl: "https://example.test/v1" },
+			{ id: "claude-haiku", provider: "anthropic", api: "anthropic-messages", baseUrl: "https://example.test/anthropic" },
+		];
+		expect(resolvePredictionModel(models, "openai/fast-mini")?.id).toBe("fast-mini");
+		expect(resolvePredictionModel(models, "fast-mini")?.id).toBe("fast-mini");
+		expect(resolvePredictionModel(models, "mini")?.id).toBe("fast-mini");
+	});
+
+	test("buildPredictionRequest and extractReplyTextFromResponse support all 3 APIs", () => {
+		const respReq = buildPredictionRequest(
+			{ id: "fast-mini", provider: "openai", api: "openai-responses", baseUrl: "https://gw.test/v1" },
+			"User: hi",
+			{ "Ocp-Apim-Subscription-Key": "secret" },
+		);
+		expect(respReq?.url).toBe("https://gw.test/v1/responses");
+		expect(respReq?.headers["Ocp-Apim-Subscription-Key"]).toBe("secret");
+		expect(respReq?.headers.Authorization).toBeUndefined();
+		expect(
+			extractReplyTextFromResponse("openai-responses", {
+				output: [{ content: [{ type: "output_text", text: "opt1\nopt2" }] }],
+			}),
+		).toBe("opt1\nopt2");
+
+		const chatReq = buildPredictionRequest(
+			{ id: "fast-chat", provider: "p", api: "openai-completions", baseUrl: "https://gw.test/v1/" },
+			"User: hi",
+			{},
+			"sk-123",
+		);
+		expect(chatReq?.url).toBe("https://gw.test/v1/chat/completions");
+		expect(chatReq?.headers.Authorization).toBe("Bearer sk-123");
+		expect(
+			extractReplyTextFromResponse("openai-completions", {
+				choices: [{ message: { content: "a\nb" } }],
+			}),
+		).toBe("a\nb");
+
+		const claudeReq = buildPredictionRequest(
+			{ id: "haiku", provider: "a", api: "anthropic-messages", baseUrl: "https://gw.test/Anthropic" },
+			"User: hi",
+			{},
+			"ant-key",
+		);
+		expect(claudeReq?.url).toBe("https://gw.test/Anthropic/v1/messages");
+		expect(claudeReq?.headers["x-api-key"]).toBe("ant-key");
+		expect(
+			extractReplyTextFromResponse("anthropic-messages", {
+				content: [{ type: "text", text: "x\ny" }],
+			}),
+		).toBe("x\ny");
+	});
+
+	test("loadConfig and saveConfig round-trip cleanly", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cpm-test-"));
+		const cfgPath = path.join(tmpDir, "config.json");
+		expect(loadConfig(cfgPath)).toEqual({});
+		saveConfig({ model: "openai/fast-mini" }, cfgPath);
+		expect(loadConfig(cfgPath)).toEqual({ model: "openai/fast-mini" });
+		saveConfig({}, cfgPath);
+		expect(loadConfig(cfgPath)).toEqual({});
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	});
+});
+
+describe("composerPredictionMulti askDialog & session resume flow", () => {
+	test("includes Select all option, intercepts 2nd Tab, restores on resume, and handles Alt+E", async () => {
+		const events = new Map<string, (event: unknown, ctx: unknown) => void>();
+		let keyHandler: ((key: { id: string; kind?: string }) => boolean) | undefined;
+		let editorText = "";
+		let widgetLines: readonly string[] | undefined;
+		let askCalls = 0;
+
+		let entries: SessionEntryLike[] = [
+			{ type: "message", message: { role: "assistant" } },
+			{
+				type: "model_usage",
+				purpose: "composer-prediction",
+				stopReason: "stop",
+				completion: { reply: "task one\ntask two\ntask three" },
+			},
+		];
+
+		const pi = {
+			setLabel: () => {},
+			on: (name: string, fn: (event: unknown, ctx: unknown) => void) => {
+				events.set(name, fn);
+			},
+			registerCommand: () => {},
+			appendEntry: () => {},
+		};
+		const ctx = {
+			hasUI: true,
+			sessionManager: { getEntries: () => entries },
+			modelRegistry: { getAvailable: () => [], getApiKey: async () => undefined },
+			ui: {
+				getEditorText: () => editorText,
+				setEditorText: (t: string) => {
+					editorText = t;
+				},
+				notify: () => {},
+				setWidget: (key: string, content: readonly string[] | undefined) => {
+					if (key === WIDGET_KEY) widgetLines = content;
+				},
+				askDialog: async (questions: Array<{ multi?: boolean; options: Array<{ label: string }> }>) => {
+					askCalls++;
+					expect(questions[0]?.multi).toBe(true);
+					expect(questions[0]?.options[0]?.label).toBe("Select all (3)");
+					return {
+						kind: "submit" as const,
+						results: [
+							{
+								id: "predictions",
+								question: "",
+								options: ["Select all (3)", "task one", "task two", "task three"],
+								multi: true,
+								selectedOptions: askCalls === 1 ? ["Select all (3)"] : ["task one", "task three"],
+							},
+						],
+					};
+				},
+				composer: {
+					addKeyHandler: (fn: (key: { id: string; kind?: string }) => boolean) => {
+						keyHandler = fn;
+						return () => {
+							keyHandler = undefined;
+						};
+					},
+				},
+			},
+		};
+
+		composerPredictionMulti(pi as never);
+
+		// Resume shows saved suggestions widget; single Tab opens checkboxes and Select all expands all 3
+		events.get("session_start")?.({}, ctx);
+		expect(widgetLines?.length).toBe(4);
+		expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(true);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(askCalls).toBe(1);
+		expect(widgetLines).toBeUndefined();
+		expect(editorText).toBe("1. task one\n2. task two\n3. task three");
+
+		// Live turn (widget hidden): 1st Tab passes through, 2nd Tab intercepts
+		editorText = "";
+		expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(false);
+		editorText = "task one";
+		expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(true);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(askCalls).toBe(2);
+		expect(editorText).toBe("1. task one\n2. task three");
+
+		// Alt+S and Alt+E work directly
+		expect(keyHandler?.({ id: PICK_KEY, kind: "press" })).toBe(true);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(askCalls).toBe(3);
+
+		editorText = "";
+		expect(keyHandler?.({ id: ALL_KEY, kind: "press" })).toBe(true);
+		expect(editorText).toBe("1. task one\n2. task two\n3. task three");
+
+		// Switching to an empty session clears widget
+		entries = [];
+		events.get("session_switch")?.({ reason: "new" }, ctx);
+		expect(widgetLines).toBeUndefined();
+	});
+});
