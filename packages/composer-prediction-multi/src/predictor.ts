@@ -3,10 +3,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parsePredictionChoices, type SessionEntryLike } from "./helpers";
 
-const MAX_TAIL_MESSAGES = 6;
-const MAX_TAIL_CHARS = 6_000;
-const MAX_MSG_CHARS = 1_500;
-const REQUEST_TIMEOUT_MS = 12_000;
+const DEFAULT_MAX_TAIL_MESSAGES = 6;
+const DEFAULT_MAX_TAIL_CHARS = 6_000;
+const DEFAULT_MAX_MSG_CHARS = 1_500;
+const DEFAULT_MAX_COMPACTION_SUMMARY_CHARS = 2_500;
+const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
 
 export const SYSTEM_PROMPT = [
 	"Predict the user's next 4 most likely short, actionable follow-up messages based on the recent conversation.",
@@ -15,9 +16,26 @@ export const SYSTEM_PROMPT = [
 	"If there is no clear follow-up, output NO_PREDICTION.",
 ].join(" ");
 
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
+
 export interface ExtensionConfig {
 	model?: string;
+	reasoningEffort?: ReasoningEffort;
+	maxOutputTokens?: number;
+	maxTailMessages?: number;
+	maxTailChars?: number;
+	maxMsgChars?: number;
+	maxCompactionSummaryChars?: number;
+	requestTimeoutMs?: number;
 }
+
+const VALID_REASONING_EFFORTS: Record<ReasoningEffort, true> = {
+	none: true,
+	minimal: true,
+	low: true,
+	medium: true,
+	high: true,
+};
 
 export interface RegistryModelLike {
 	readonly id: string;
@@ -60,10 +78,28 @@ export function loadConfig(configPath = defaultConfigPath()): ExtensionConfig {
 	try {
 		const raw = fs.readFileSync(configPath, "utf8");
 		const parsed = JSON.parse(raw) as unknown;
-		if (parsed && typeof parsed === "object" && "model" in parsed && typeof parsed.model === "string") {
-			const model = parsed.model.trim();
-			return model ? { model } : {};
+		if (!parsed || typeof parsed !== "object") return {};
+		const rec = parsed as Record<string, unknown>;
+		const out: ExtensionConfig = {};
+		if (typeof rec.model === "string" && rec.model.trim()) out.model = rec.model.trim();
+		const effort = typeof rec.reasoningEffort === "string" ? rec.reasoningEffort.trim() : "";
+		if (effort in VALID_REASONING_EFFORTS) {
+			out.reasoningEffort = effort as ReasoningEffort;
 		}
+		const readPosInt = (key: string, min: number): number | undefined => {
+			const v = rec[key];
+			return typeof v === "number" && Number.isFinite(v) && v >= min ? Math.round(v) : undefined;
+		};
+		out.maxOutputTokens = readPosInt("maxOutputTokens", 32);
+		out.maxTailMessages = readPosInt("maxTailMessages", 1);
+		out.maxTailChars = readPosInt("maxTailChars", 200);
+		out.maxMsgChars = readPosInt("maxMsgChars", 100);
+		out.maxCompactionSummaryChars = readPosInt("maxCompactionSummaryChars", 200);
+		out.requestTimeoutMs = readPosInt("requestTimeoutMs", 1_000);
+		for (const k of Object.keys(out) as (keyof ExtensionConfig)[]) {
+			if (out[k] === undefined) delete out[k];
+		}
+		return out;
 	} catch {
 		// Absent or unreadable config defaults to built-in predictions.
 	}
@@ -72,8 +108,31 @@ export function loadConfig(configPath = defaultConfigPath()): ExtensionConfig {
 
 export function saveConfig(config: ExtensionConfig, configPath = defaultConfigPath()): void {
 	fs.mkdirSync(path.dirname(configPath), { recursive: true });
-	const clean: ExtensionConfig = config.model?.trim() ? { model: config.model.trim() } : {};
-	fs.writeFileSync(configPath, `${JSON.stringify(clean, null, 2)}\n`, "utf8");
+	const existing = loadConfig(configPath);
+	const merged: ExtensionConfig = { ...existing };
+	if ("model" in config) {
+		if (config.model?.trim()) merged.model = config.model.trim();
+		else delete merged.model;
+	}
+	if ("reasoningEffort" in config) {
+		if (config.reasoningEffort) merged.reasoningEffort = config.reasoningEffort;
+		else delete merged.reasoningEffort;
+	}
+	for (const key of [
+		"maxOutputTokens",
+		"maxTailMessages",
+		"maxTailChars",
+		"maxMsgChars",
+		"maxCompactionSummaryChars",
+		"requestTimeoutMs",
+	] as const) {
+		if (key in config) {
+			const v = config[key];
+			if (typeof v === "number" && Number.isFinite(v) && v > 0) merged[key] = Math.round(v);
+			else delete merged[key];
+		}
+	}
+	fs.writeFileSync(configPath, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
 }
 
 /** Resolve configured model spec (env var overrides saved config). */
@@ -111,10 +170,16 @@ function extractMessageText(content: unknown): string {
 	return parts.join("\n").trim();
 }
 
-const MAX_COMPACTION_SUMMARY_CHARS = 2_500;
-
 /** Build a compact tail of recent turns (and any latest compaction summary) for fast prediction. */
-export function buildConversationTail(entries: readonly SessionEntryLike[]): string {
+export function buildConversationTail(
+	entries: readonly SessionEntryLike[],
+	options?: Pick<ExtensionConfig, "maxTailMessages" | "maxTailChars" | "maxMsgChars" | "maxCompactionSummaryChars">,
+): string {
+	const maxTailMessages = options?.maxTailMessages ?? DEFAULT_MAX_TAIL_MESSAGES;
+	const maxTailChars = options?.maxTailChars ?? DEFAULT_MAX_TAIL_CHARS;
+	const maxMsgChars = options?.maxMsgChars ?? DEFAULT_MAX_MSG_CHARS;
+	const maxCompactionChars = options?.maxCompactionSummaryChars ?? DEFAULT_MAX_COMPACTION_SUMMARY_CHARS;
+
 	const turns: string[] = [];
 	let compactionSummary: string | undefined;
 	for (let i = entries.length - 1; i >= 0; i--) {
@@ -123,20 +188,18 @@ export function buildConversationTail(entries: readonly SessionEntryLike[]): str
 			const trimmed = entry.summary.trim();
 			if (trimmed) {
 				compactionSummary =
-					trimmed.length > MAX_COMPACTION_SUMMARY_CHARS
-						? `${trimmed.slice(0, MAX_COMPACTION_SUMMARY_CHARS)}…`
-						: trimmed;
+					trimmed.length > maxCompactionChars ? `${trimmed.slice(0, maxCompactionChars)}…` : trimmed;
 			}
 			// Compaction marks the context boundary; keep messages collected after it.
 			break;
 		}
-		if (turns.length >= MAX_TAIL_MESSAGES) continue;
+		if (turns.length >= maxTailMessages) continue;
 		if (entry?.type !== "message") continue;
 		const role = entry.message?.role;
 		if (role !== "user" && role !== "assistant") continue;
 		const text = extractMessageText(entry.message?.content);
 		if (!text) continue;
-		const clipped = text.length > MAX_MSG_CHARS ? `${text.slice(0, MAX_MSG_CHARS)}…` : text;
+		const clipped = text.length > maxMsgChars ? `${text.slice(0, maxMsgChars)}…` : text;
 		turns.push(`${role === "user" ? "User" : "Assistant"}: ${clipped}`);
 	}
 	turns.reverse();
@@ -144,8 +207,8 @@ export function buildConversationTail(entries: readonly SessionEntryLike[]): str
 		turns.unshift(`Compacted session summary:\n${compactionSummary}`);
 	}
 	let joined = turns.join("\n\n");
-	if (joined.length > MAX_TAIL_CHARS) {
-		joined = joined.slice(joined.length - MAX_TAIL_CHARS);
+	if (joined.length > maxTailChars) {
+		joined = joined.slice(joined.length - maxTailChars);
 	}
 	return joined;
 }
@@ -162,9 +225,13 @@ export function buildPredictionRequest(
 	tail: string,
 	resolvedHeaders: Record<string, string>,
 	apiKey?: string,
+	options?: Pick<ExtensionConfig, "reasoningEffort" | "maxOutputTokens">,
 ): PredictionHttpRequest | undefined {
 	const base = model.baseUrl?.replace(/\/+$/, "");
 	if (!base) return undefined;
+
+	const maxTokens = options?.maxOutputTokens ?? 512;
+	const reasoningEffort: ReasoningEffort = options?.reasoningEffort ?? "none";
 
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
@@ -187,7 +254,7 @@ export function buildPredictionRequest(
 			headers,
 			body: {
 				model: model.id,
-				max_tokens: 256,
+				max_tokens: maxTokens,
 				system: SYSTEM_PROMPT,
 				messages: [{ role: "user", content: tail }],
 			},
@@ -201,10 +268,10 @@ export function buildPredictionRequest(
 			model: model.id,
 			instructions: SYSTEM_PROMPT,
 			input: tail,
-			max_output_tokens: 512,
+			max_output_tokens: maxTokens,
 		};
 		if (model.reasoning) {
-			body.reasoning = { effort: "low" };
+			body.reasoning = { effort: reasoningEffort };
 		}
 		return {
 			url: `${base}/responses`,
@@ -219,7 +286,7 @@ export function buildPredictionRequest(
 		headers,
 		body: {
 			model: model.id,
-			max_tokens: 256,
+			max_tokens: maxTokens,
 			messages: [
 				{ role: "system", content: SYSTEM_PROMPT },
 				{ role: "user", content: tail },
@@ -285,7 +352,8 @@ export async function fetchFastPredictions(
 		return undefined;
 	}
 
-	const tail = buildConversationTail(entries);
+	const cfg = loadConfig();
+	const tail = buildConversationTail(entries, cfg);
 	if (!tail) {
 		logDiagnostic(`skip: empty conversation tail (${entries.length} entries)`);
 		return undefined;
@@ -328,21 +396,29 @@ export async function fetchFastPredictions(
 		apiKey = undefined;
 	}
 
-	const req = buildPredictionRequest(model, tail, rawHeaders, apiKey);
+	const req = buildPredictionRequest(model, tail, rawHeaders, apiKey, cfg);
 	if (!req) {
 		logDiagnostic(`skip: no baseUrl for ${model.provider}/${model.id}`);
 		return undefined;
 	}
 
-	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+	const timeout = AbortSignal.timeout(cfg.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
 	const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 
-	const response = await fetch(req.url, {
+	let response = await fetch(req.url, {
 		method: "POST",
 		headers: req.headers,
 		body: JSON.stringify(req.body),
 		signal: combinedSignal,
 	});
+	if (response.status === 400 && model.api === "openai-responses" && model.reasoning) {
+		response = await fetch(req.url, {
+			method: "POST",
+			headers: req.headers,
+			body: JSON.stringify({ ...req.body, reasoning: { effort: "low" } }),
+			signal: combinedSignal,
+		});
+	}
 	const latencyMs = Math.round(performance.now() - t0);
 	if (!response.ok) {
 		const errSnippet = (await response.text().catch(() => "")).slice(0, 160).replace(/\s+/g, " ");

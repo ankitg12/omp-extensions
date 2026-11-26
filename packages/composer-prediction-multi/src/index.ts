@@ -192,6 +192,11 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 			if (key.id === "tab") {
 				const draft = ctx.ui.getEditorText();
 				const { choices } = getPredictionSet(ctx);
+				if (widgetVisible && draft === "" && choices.length === 1) {
+					hideWidget(ctx);
+					ctx.ui.setEditorText(choices[0]);
+					return true;
+				}
 				if (choices.length >= 2 && (choices.includes(draft) || (widgetVisible && draft === ""))) {
 					void openCheckboxPicker(ctx);
 					return true;

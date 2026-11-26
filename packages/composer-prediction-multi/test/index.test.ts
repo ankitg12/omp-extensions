@@ -188,14 +188,24 @@ describe("fast-model predictor helpers", () => {
 		);
 	});
 
-	test("buildPredictionRequest adds low reasoning effort only for reasoning openai-responses models", () => {
+		test("buildPredictionRequest defaults reasoning effort to none and respects config overrides", () => {
 		const reasoningReq = buildPredictionRequest(
 			{ id: "fast-reason", provider: "p", api: "openai-responses", baseUrl: "https://ex.test/v1", reasoning: true },
 			"User: hi",
 			{ "api-key": "k" },
 		);
 		expect(reasoningReq?.body.max_output_tokens).toBe(512);
-		expect(reasoningReq?.body.reasoning).toEqual({ effort: "low" });
+		expect(reasoningReq?.body.reasoning).toEqual({ effort: "none" });
+
+		const customReq = buildPredictionRequest(
+			{ id: "fast-reason", provider: "p", api: "openai-responses", baseUrl: "https://ex.test/v1", reasoning: true },
+			"User: hi",
+			{ "api-key": "k" },
+			undefined,
+			{ reasoningEffort: "low", maxOutputTokens: 256 },
+		);
+		expect(customReq?.body.max_output_tokens).toBe(256);
+		expect(customReq?.body.reasoning).toEqual({ effort: "low" });
 
 		const plainReq = buildPredictionRequest(
 			{ id: "fast-plain", provider: "p", api: "openai-responses", baseUrl: "https://ex.test/v1" },
@@ -205,14 +215,43 @@ describe("fast-model predictor helpers", () => {
 		expect(plainReq?.body.reasoning).toBeUndefined();
 	});
 
-	test("loadConfig and saveConfig round-trip cleanly", () => {
+	test("loadConfig and saveConfig round-trip model, reasoningEffort, and maxOutputTokens", () => {
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cpm-test-"));
-		const cfgPath = path.join(tmpDir, "config.json");
+		const cfgPath = path.join(tmpDir, "cfg.json");
 		expect(loadConfig(cfgPath)).toEqual({});
-		saveConfig({ model: "openai/fast-mini" }, cfgPath);
-		expect(loadConfig(cfgPath)).toEqual({ model: "openai/fast-mini" });
-		saveConfig({}, cfgPath);
-		expect(loadConfig(cfgPath)).toEqual({});
+		saveConfig(
+			{
+				model: "openai/fast-mini",
+				reasoningEffort: "none",
+				maxOutputTokens: 512,
+				maxTailMessages: 4,
+				maxTailChars: 4000,
+				maxMsgChars: 800,
+				maxCompactionSummaryChars: 1500,
+				requestTimeoutMs: 8000,
+			},
+			cfgPath,
+		);
+		expect(loadConfig(cfgPath)).toEqual({
+			model: "openai/fast-mini",
+			reasoningEffort: "none",
+			maxOutputTokens: 512,
+			maxTailMessages: 4,
+			maxTailChars: 4000,
+			maxMsgChars: 800,
+			maxCompactionSummaryChars: 1500,
+			requestTimeoutMs: 8000,
+		});
+		saveConfig({ model: undefined }, cfgPath);
+		expect(loadConfig(cfgPath)).toEqual({
+			reasoningEffort: "none",
+			maxOutputTokens: 512,
+			maxTailMessages: 4,
+			maxTailChars: 4000,
+			maxMsgChars: 800,
+			maxCompactionSummaryChars: 1500,
+			requestTimeoutMs: 8000,
+		});
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
 
@@ -229,8 +268,11 @@ describe("fast-model predictor helpers", () => {
 });
 
 describe("composerPredictionMulti askDialog & session resume flow", () => {
-	test("includes Select all option, intercepts 2nd Tab, restores on resume, and handles Alt+E", async () => {
-		const events = new Map<string, (event: unknown, ctx: unknown) => void>();
+		test("includes Select all option, intercepts 2nd Tab, restores on resume, and handles Alt+E", async () => {
+		const prevEnv = process.env.OMP_PREDICTION_MODEL;
+		process.env.OMP_PREDICTION_MODEL = "off";
+		try {
+		const events = new Map<string, (ev: unknown, ctx: unknown) => void>();
 		let keyHandler: ((key: { id: string; kind?: string }) => boolean) | undefined;
 		let editorText = "";
 		let widgetLines: readonly string[] | undefined;
@@ -357,5 +399,9 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 		expect(keyHandler?.({ id: "escape", kind: "press" })).toBe(true);
 		events.get("auto_compaction_end")?.({ aborted: true, willRetry: false }, ctx);
 		expect(widgetLines).toBeUndefined();
+		} finally {
+			if (prevEnv === undefined) delete process.env.OMP_PREDICTION_MODEL;
+			else process.env.OMP_PREDICTION_MODEL = prevEnv;
+		}
 	});
 });
