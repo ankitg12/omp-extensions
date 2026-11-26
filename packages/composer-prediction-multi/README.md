@@ -25,9 +25,12 @@ Defaults to `~/.config/omp/composer-prediction-multi.json` (`OMP_PREDICTION_MODE
   "maxTailChars": 6000,
   "maxMsgChars": 1500,
   "maxCompactionSummaryChars": 2500,
-  "requestTimeoutMs": 12000
+  "requestTimeoutMs": 12000,
+  "maxRetries": 1
 }
 ```
+
+A quiet status-bar indicator (`💡 predicting…`, `💡 retrying…`, `💡 N (Alt+S)`, or `💡 retry (Alt+S)`) stays visible even after dismissing the widget with `Esc`, and transient timeouts/5xx responses retry automatically once (`maxRetries`).
 
 Diagnostics (status, latency, errors — no secrets) are written to `$XDG_STATE_HOME/omp/composer-prediction-multi.log` (default `~/.local/state/omp/composer-prediction-multi.log`).
 

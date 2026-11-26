@@ -229,6 +229,7 @@ describe("fast-model predictor helpers", () => {
 				maxMsgChars: 800,
 				maxCompactionSummaryChars: 1500,
 				requestTimeoutMs: 8000,
+				maxRetries: 2,
 			},
 			cfgPath,
 		);
@@ -241,6 +242,7 @@ describe("fast-model predictor helpers", () => {
 			maxMsgChars: 800,
 			maxCompactionSummaryChars: 1500,
 			requestTimeoutMs: 8000,
+			maxRetries: 2,
 		});
 		saveConfig({ model: undefined }, cfgPath);
 		expect(loadConfig(cfgPath)).toEqual({
@@ -251,6 +253,7 @@ describe("fast-model predictor helpers", () => {
 			maxMsgChars: 800,
 			maxCompactionSummaryChars: 1500,
 			requestTimeoutMs: 8000,
+			maxRetries: 2,
 		});
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
@@ -277,6 +280,7 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 		let terminalHandler: ((data: string) => { consume?: boolean } | undefined) | undefined;
 		let editorText = "";
 		let widgetLines: readonly string[] | undefined;
+		let statusText: string | undefined;
 		let askCalls = 0;
 
 		let entries: SessionEntryLike[] = [
@@ -309,6 +313,9 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 				notify: () => {},
 				setWidget: (key: string, content: readonly string[] | undefined) => {
 					if (key === WIDGET_KEY) widgetLines = content;
+				},
+				setStatus: (_key: string, text: string | undefined) => {
+					statusText = text;
 				},
 				askDialog: async (questions: Array<{ multi?: boolean; options: Array<{ label: string }> }>) => {
 					askCalls++;
@@ -425,9 +432,15 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 
 		events.get("session_compact")?.({}, ctx);
 		expect(widgetLines?.[0]).toContain("Suggestions (2) via fast-mini");
+		expect(statusText).toBe("💡 2 (Alt+S)");
 		expect(terminalHandler?.("\x1b")).toEqual({ consume: true });
 		expect(widgetLines).toBeUndefined();
+		// Status pill persists after Esc dismissal so the shortcut stays discoverable
+		expect(statusText).toBe("💡 2 (Alt+S)");
 		expect(terminalHandler?.("\x1b")).toBeUndefined();
+		// agent_start clears the status pill while the model is working
+		events.get("agent_start")?.({}, ctx);
+		expect(statusText).toBeUndefined();
 		} finally {
 			if (prevEnv === undefined) delete process.env.OMP_PREDICTION_MODEL;
 			else process.env.OMP_PREDICTION_MODEL = prevEnv;

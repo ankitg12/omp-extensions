@@ -8,6 +8,7 @@ const DEFAULT_MAX_TAIL_CHARS = 6_000;
 const DEFAULT_MAX_MSG_CHARS = 1_500;
 const DEFAULT_MAX_COMPACTION_SUMMARY_CHARS = 2_500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
+const DEFAULT_MAX_RETRIES = 1;
 
 export const SYSTEM_PROMPT = [
 	"Predict 2 to 4 short, distinct next messages the USER at the keyboard will type next in this conversation.",
@@ -30,6 +31,7 @@ export interface ExtensionConfig {
 	maxMsgChars?: number;
 	maxCompactionSummaryChars?: number;
 	requestTimeoutMs?: number;
+	maxRetries?: number;
 }
 
 const VALID_REASONING_EFFORTS: Record<ReasoningEffort, true> = {
@@ -99,6 +101,7 @@ export function loadConfig(configPath = defaultConfigPath()): ExtensionConfig {
 		out.maxMsgChars = readPosInt("maxMsgChars", 100);
 		out.maxCompactionSummaryChars = readPosInt("maxCompactionSummaryChars", 200);
 		out.requestTimeoutMs = readPosInt("requestTimeoutMs", 1_000);
+		out.maxRetries = readPosInt("maxRetries", 0);
 		for (const k of Object.keys(out) as (keyof ExtensionConfig)[]) {
 			if (out[k] === undefined) delete out[k];
 		}
@@ -128,10 +131,12 @@ export function saveConfig(config: ExtensionConfig, configPath = defaultConfigPa
 		"maxMsgChars",
 		"maxCompactionSummaryChars",
 		"requestTimeoutMs",
+		"maxRetries",
 	] as const) {
 		if (key in config) {
 			const v = config[key];
-			if (typeof v === "number" && Number.isFinite(v) && v > 0) merged[key] = Math.round(v);
+			const minVal = key === "maxRetries" ? 0 : 1;
+			if (typeof v === "number" && Number.isFinite(v) && v >= minVal) merged[key] = Math.round(v);
 			else delete merged[key];
 		}
 	}
@@ -346,6 +351,7 @@ export async function fetchFastPredictions(
 	spec: string,
 	entries: readonly SessionEntryLike[],
 	signal?: AbortSignal,
+	onRetry?: (attempt: number) => void,
 ): Promise<{ choices: string[]; modelLabel: string; latencyMs?: number } | undefined> {
 	const t0 = performance.now();
 	const model =
@@ -406,24 +412,49 @@ export async function fetchFastPredictions(
 		return undefined;
 	}
 
-	const timeout = AbortSignal.timeout(cfg.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
-	const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	const timeoutMs = cfg.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+	const maxRetries = cfg.maxRetries ?? DEFAULT_MAX_RETRIES;
+	let response: Response | undefined;
+	let lastErr: unknown;
 
-	let response = await fetch(req.url, {
-		method: "POST",
-		headers: req.headers,
-		body: JSON.stringify(req.body),
-		signal: combinedSignal,
-	});
-	if (response.status === 400 && model.api === "openai-responses" && model.reasoning) {
-		response = await fetch(req.url, {
-			method: "POST",
-			headers: req.headers,
-			body: JSON.stringify({ ...req.body, reasoning: { effort: "low" } }),
-			signal: combinedSignal,
-		});
+	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		if (signal?.aborted) return undefined;
+		if (attempt > 0) {
+			logDiagnostic(`retry #${attempt}: ${model.provider}/${model.id}`);
+			onRetry?.(attempt);
+		}
+		const timeout = AbortSignal.timeout(timeoutMs);
+		const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		try {
+			response = await fetch(req.url, {
+				method: "POST",
+				headers: req.headers,
+				body: JSON.stringify(req.body),
+				signal: combinedSignal,
+			});
+			if (response.status === 400 && model.api === "openai-responses" && model.reasoning) {
+				response = await fetch(req.url, {
+					method: "POST",
+					headers: req.headers,
+					body: JSON.stringify({ ...req.body, reasoning: { effort: "low" } }),
+					signal: combinedSignal,
+				});
+			}
+			// Retry transient server/rate-limit errors; stop immediately on 2xx or 4xx.
+			if (response.ok || (response.status < 500 && response.status !== 429)) break;
+			if (attempt < maxRetries) continue;
+		} catch (err) {
+			if (signal?.aborted) throw err;
+			lastErr = err;
+			if (attempt < maxRetries) continue;
+			throw err;
+		}
 	}
+
 	const latencyMs = Math.round(performance.now() - t0);
+	if (!response) {
+		throw lastErr ?? new Error("Prediction request failed");
+	}
 	if (!response.ok) {
 		const errSnippet = (await response.text().catch(() => "")).slice(0, 160).replace(/\s+/g, " ");
 		logDiagnostic(`error: ${model.provider}/${model.id} HTTP ${response.status} (${latencyMs}ms) ${errSnippet}`);

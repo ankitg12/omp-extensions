@@ -22,6 +22,7 @@ import {
 
 export const PICK_KEY = "alt+s";
 export const ALL_KEY = "alt+e";
+const STATUS_KEY = "composer-prediction-multi";
 
 export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	pi.setLabel("composer-prediction-multi");
@@ -36,6 +37,13 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		data === "\x1b" || data === "\x1b[27u" || data === "\x1b[27;1u" || data === "\x1b[27;1:1u";
 	let pendingPredictionAbort: AbortController | undefined;
 	let lastPredictedAnchor: string | undefined;
+
+	const setStatusPill = (ctx: Pick<ExtensionContext, "hasUI" | "ui">, text: string | undefined): void => {
+		if (!ctx.hasUI) return;
+		if (typeof ctx.ui.setStatus === "function") {
+			ctx.ui.setStatus(STATUS_KEY, text);
+		}
+	};
 
 	const cancelPendingPrediction = (): void => {
 		pendingPredictionAbort?.abort();
@@ -75,15 +83,23 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		pendingPredictionAbort = controller;
 		const registry = ctx.modelRegistry as unknown as ModelRegistryLike;
 
-		void fetchFastPredictions(registry, modelSpec, entries, controller.signal)
+		setStatusPill(ctx, "💡 predicting…");
+		void fetchFastPredictions(registry, modelSpec, entries, controller.signal, () => {
+			if (!controller.signal.aborted) setStatusPill(ctx, "💡 retrying…");
+		})
 			.then(result => {
-				if (controller.signal.aborted || !result || result.choices.length === 0) return;
+				if (controller.signal.aborted) return;
+				if (!result || result.choices.length === 0) {
+					setStatusPill(ctx, undefined);
+					return;
+				}
 				pi.appendEntry(CUSTOM_ENTRY_TYPE, { choices: result.choices, model: result.modelLabel });
 				showSuggestionsWidget(ctx, result.choices, result.modelLabel);
 			})
 			.catch(err => {
 				if (!controller.signal.aborted) {
 					logDiagnostic(`exception: ${modelSpec}: ${String(err)}`);
+					setStatusPill(ctx, "💡 retry (Alt+S)");
 				}
 				if (lastPredictedAnchor === anchor) lastPredictedAnchor = undefined;
 			})
@@ -118,7 +134,9 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		choices: readonly string[],
 		sourceModel?: string,
 	): void => {
-		if (!ctx.hasUI || pickerOpen) return;
+		if (!ctx.hasUI) return;
+		setStatusPill(ctx, choices.length > 0 ? `💡 ${choices.length} (Alt+S)` : undefined);
+		if (pickerOpen) return;
 		const lines = renderSuggestionsWidget(choices, sourceModel);
 		widgetVisible = Boolean(lines);
 		ctx.ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
@@ -286,6 +304,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		cancelPendingPrediction();
 		closePicker();
 		hideWidget(ctx);
+		setStatusPill(ctx, undefined);
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
