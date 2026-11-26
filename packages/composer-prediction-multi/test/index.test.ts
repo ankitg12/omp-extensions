@@ -274,6 +274,7 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 		try {
 		const events = new Map<string, (ev: unknown, ctx: unknown) => void>();
 		let keyHandler: ((key: { id: string; kind?: string }) => boolean) | undefined;
+		let terminalHandler: ((data: string) => { consume?: boolean } | undefined) | undefined;
 		let editorText = "";
 		let widgetLines: readonly string[] | undefined;
 		let askCalls = 0;
@@ -326,8 +327,14 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 						],
 					};
 				},
+								onTerminalInput: (fn: (data: string) => { consume?: boolean } | undefined) => {
+					terminalHandler = fn;
+					return () => {
+						terminalHandler = undefined;
+					};
+				},
 				composer: {
-					addKeyHandler: (fn: (key: { id: string; kind?: string }) => boolean) => {
+					addKeyHandler: (fn: (key: { id: string; kind: string }) => boolean) => {
 						keyHandler = fn;
 						return () => {
 							keyHandler = undefined;
@@ -400,7 +407,7 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 		events.get("auto_compaction_end")?.({ aborted: true, willRetry: false }, ctx);
 		expect(widgetLines).toBeUndefined();
 
-		// Esc aborts an open askDialog via its AbortSignal
+		// Single raw/Kitty Esc via onTerminalInput aborts open askDialog and dismisses widget
 		let capturedSignal: AbortSignal | undefined;
 		const dialogGate = Promise.withResolvers<unknown>();
 		ctx.ui.askDialog = async (_qs: unknown, opts?: { signal?: AbortSignal }) => {
@@ -411,10 +418,16 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 		editorText = "";
 		expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(true);
 		expect(capturedSignal?.aborted).toBe(false);
-		expect(keyHandler?.({ id: "escape", kind: "press" })).toBe(true);
+		expect(terminalHandler?.("\x1b[27u")).toEqual({ consume: true });
 		expect(capturedSignal?.aborted).toBe(true);
 		dialogGate.resolve(undefined);
 		await Promise.resolve();
+
+		events.get("session_compact")?.({}, ctx);
+		expect(widgetLines?.[0]).toContain("Suggestions (2) via fast-mini");
+		expect(terminalHandler?.("\x1b")).toEqual({ consume: true });
+		expect(widgetLines).toBeUndefined();
+		expect(terminalHandler?.("\x1b")).toBeUndefined();
 		} finally {
 			if (prevEnv === undefined) delete process.env.OMP_PREDICTION_MODEL;
 			else process.env.OMP_PREDICTION_MODEL = prevEnv;

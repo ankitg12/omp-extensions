@@ -27,9 +27,13 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	pi.setLabel("composer-prediction-multi");
 
 	let removeKeyHandler: (() => void) | undefined;
+	let removeTerminalInput: (() => void) | undefined;
 	let pickerOpen = false;
 	let pickerAbort: AbortController | undefined;
 	let widgetVisible = false;
+
+	const isEscapeSequence = (data: string): boolean =>
+		data === "\x1b" || data === "\x1b[27u" || data === "\x1b[27;1u" || data === "\x1b[27;1:1u";
 	let pendingPredictionAbort: AbortController | undefined;
 	let lastPredictedAnchor: string | undefined;
 
@@ -151,7 +155,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 					{
 						id: "predictions",
 						header: "Next prompt",
-						question: "Select one or more suggested prompts (Space toggle, Enter insert, Esc×2 close):",
+						question: "Select one or more suggested prompts (Space toggle, Enter insert, Esc close):",
 						multi: true,
 						options: [
 							{ label: selectAllOptionLabel(choices.length), description: "Include every suggestion below" },
@@ -193,6 +197,21 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		closePicker();
 		if (!ctx.hasUI) return;
 		removeKeyHandler?.();
+		removeTerminalInput?.();
+		if (typeof ctx.ui.onTerminalInput === "function") {
+			removeTerminalInput = ctx.ui.onTerminalInput(data => {
+				if (!isEscapeSequence(data)) return undefined;
+				if (pickerAbort) {
+					closePicker();
+					return { consume: true };
+				}
+				if (widgetVisible) {
+					hideWidget(ctx);
+					return { consume: true };
+				}
+				return undefined;
+			});
+		}
 		removeKeyHandler = ctx.ui.composer.addKeyHandler(key => {
 			if (key.kind === "release") return false;
 			if (key.id === PICK_KEY) {
