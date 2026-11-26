@@ -109,11 +109,18 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	};
 
 	const openCheckboxPicker = async (
-		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager">,
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry">,
 	): Promise<void> => {
 		if (!ctx.hasUI || pickerOpen) return;
 		const { choices } = getPredictionSet(ctx);
 		if (choices.length === 0) {
+			const modelSpec = getConfiguredModelSpec();
+			if (modelSpec) {
+				lastPredictedAnchor = undefined;
+				ctx.ui.notify(`Generating predictions via ${modelSpec}…`, "info");
+				triggerFastPrediction(ctx);
+				return;
+			}
 			ctx.ui.notify("No composer predictions available for the current turn.", "info");
 			return;
 		}
@@ -161,7 +168,9 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		ctx.ui.setEditorText(mergeIntoComposer(ctx.ui.getEditorText(), choices, choices));
 	};
 
-	const attachComposer = (ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager">): void => {
+	const attachComposer = (
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry" | "isIdle">,
+	): void => {
 		cancelPendingPrediction();
 		if (!ctx.hasUI) return;
 		removeKeyHandler?.();
@@ -191,6 +200,9 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		});
 		const saved = getPredictionSet(ctx);
 		showSuggestionsWidget(ctx, saved.choices, saved.sourceModel);
+		if (saved.choices.length === 0 && (typeof ctx.isIdle !== "function" || ctx.isIdle())) {
+			triggerFastPrediction(ctx);
+		}
 	};
 
 	pi.on("session_start", (_event, ctx) => {
@@ -207,6 +219,9 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		lastPredictedAnchor = undefined;
 		const saved = getPredictionSet(ctx);
 		showSuggestionsWidget(ctx, saved.choices, saved.sourceModel);
+		if (saved.choices.length === 0 && (typeof ctx.isIdle !== "function" || ctx.isIdle())) {
+			triggerFastPrediction(ctx);
+		}
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
