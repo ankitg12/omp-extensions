@@ -1,0 +1,11 @@
+{
+  "name": "@ankitg12/new-with-prompt",
+  "version": "0.1.0",
+  "description": "Start a new OMP session and immediately send an initial prompt via /newp",
+  "license": "MIT",
+  "author": "Ankit Gaur",
+  "keywords": ["pi-package", "pi-extension"],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  }
+}
