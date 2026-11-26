@@ -24,18 +24,36 @@ export interface RegistryModelLike {
 	readonly provider: string;
 	readonly api: string;
 	readonly baseUrl?: string;
+	readonly reasoning?: boolean;
 	readonly headers?: Record<string, string>;
 	readonly resolveHeaders?: (signal?: AbortSignal) => Promise<Record<string, string>>;
 }
 
 export interface ModelRegistryLike {
 	getAvailable(): readonly RegistryModelLike[];
+	getAll?(): readonly RegistryModelLike[];
 	getApiKey(model: RegistryModelLike): Promise<string | undefined>;
+	resolveModelHeaders?(model: RegistryModelLike, signal?: AbortSignal): Promise<Record<string, string> | undefined>;
+	getProviderHeaders?(provider: string): Promise<Record<string, string> | undefined>;
 }
 
 export function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
 	const xdgConfigHome = env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), ".config");
 	return path.join(xdgConfigHome, "omp", "composer-prediction-multi.json");
+}
+
+export function defaultLogPath(env: NodeJS.ProcessEnv = process.env): string {
+	const xdgStateHome = env.XDG_STATE_HOME?.trim() || path.join(os.homedir(), ".local", "state");
+	return path.join(xdgStateHome, "omp", "composer-prediction-multi.log");
+}
+
+export function logDiagnostic(message: string, logPath = defaultLogPath()): void {
+	try {
+		fs.mkdirSync(path.dirname(logPath), { recursive: true });
+		fs.appendFileSync(logPath, `${new Date().toISOString()} ${message}\n`, "utf8");
+	} catch {
+		// Best-effort diagnostics; never block the extension.
+	}
 }
 
 export function loadConfig(configPath = defaultConfigPath()): ExtensionConfig {
@@ -179,15 +197,19 @@ export function buildPredictionRequest(
 	if (!hasAuth && usableKey) headers.Authorization = `Bearer ${usableKey}`;
 
 	if (model.api === "openai-responses") {
+		const body: Record<string, unknown> = {
+			model: model.id,
+			instructions: SYSTEM_PROMPT,
+			input: tail,
+			max_output_tokens: 512,
+		};
+		if (model.reasoning) {
+			body.reasoning = { effort: "low" };
+		}
 		return {
 			url: `${base}/responses`,
 			headers,
-			body: {
-				model: model.id,
-				instructions: SYSTEM_PROMPT,
-				input: tail,
-				max_output_tokens: 256,
-			},
+			body,
 		};
 	}
 
@@ -253,17 +275,52 @@ export async function fetchFastPredictions(
 	spec: string,
 	entries: readonly SessionEntryLike[],
 	signal?: AbortSignal,
-): Promise<{ choices: string[]; modelLabel: string } | undefined> {
-	const model = resolvePredictionModel(registry.getAvailable(), spec);
-	if (!model) return undefined;
+): Promise<{ choices: string[]; modelLabel: string; latencyMs?: number } | undefined> {
+	const t0 = performance.now();
+	const model =
+		resolvePredictionModel(registry.getAvailable(), spec) ??
+		(typeof registry.getAll === "function" ? resolvePredictionModel(registry.getAll(), spec) : undefined);
+	if (!model) {
+		logDiagnostic(`skip: model "${spec}" not found in registry`);
+		return undefined;
+	}
 
 	const tail = buildConversationTail(entries);
-	if (!tail) return undefined;
+	if (!tail) {
+		logDiagnostic(`skip: empty conversation tail (${entries.length} entries)`);
+		return undefined;
+	}
 
-	const resolvedHeaders: Record<string, string> = {
-		...(model.headers ?? {}),
-		...(model.resolveHeaders ? await model.resolveHeaders(signal) : {}),
+	const rawHeaders: Record<string, string> = {};
+	const mergeHeaders = (src?: Record<string, string>): void => {
+		if (!src) return;
+		for (const [k, v] of Object.entries(src)) {
+			// Skip unresolved "!cmd" placeholders if a static header map is passed before resolution.
+			if (typeof v === "string" && !v.startsWith("!")) rawHeaders[k] = v;
+		}
 	};
+	mergeHeaders(model.headers);
+	if (typeof registry.getProviderHeaders === "function") {
+		try {
+			mergeHeaders(await registry.getProviderHeaders(model.provider));
+		} catch (err) {
+			logDiagnostic(`warn: getProviderHeaders(${model.provider}) failed: ${String(err)}`);
+		}
+	}
+	if (typeof registry.resolveModelHeaders === "function") {
+		try {
+			mergeHeaders(await registry.resolveModelHeaders(model, signal));
+		} catch (err) {
+			logDiagnostic(`warn: resolveModelHeaders(${model.provider}/${model.id}) failed: ${String(err)}`);
+		}
+	} else if (typeof model.resolveHeaders === "function") {
+		try {
+			mergeHeaders(await model.resolveHeaders(signal));
+		} catch (err) {
+			logDiagnostic(`warn: model.resolveHeaders(${model.provider}/${model.id}) failed: ${String(err)}`);
+		}
+	}
+
 	let apiKey: string | undefined;
 	try {
 		apiKey = await registry.getApiKey(model);
@@ -271,8 +328,11 @@ export async function fetchFastPredictions(
 		apiKey = undefined;
 	}
 
-	const req = buildPredictionRequest(model, tail, resolvedHeaders, apiKey);
-	if (!req) return undefined;
+	const req = buildPredictionRequest(model, tail, rawHeaders, apiKey);
+	if (!req) {
+		logDiagnostic(`skip: no baseUrl for ${model.provider}/${model.id}`);
+		return undefined;
+	}
 
 	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 	const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -283,12 +343,21 @@ export async function fetchFastPredictions(
 		body: JSON.stringify(req.body),
 		signal: combinedSignal,
 	});
-	if (!response.ok) return undefined;
+	const latencyMs = Math.round(performance.now() - t0);
+	if (!response.ok) {
+		const errSnippet = (await response.text().catch(() => "")).slice(0, 160).replace(/\s+/g, " ");
+		logDiagnostic(`error: ${model.provider}/${model.id} HTTP ${response.status} (${latencyMs}ms) ${errSnippet}`);
+		return undefined;
+	}
 
 	const json = (await response.json()) as unknown;
 	const reply = extractReplyTextFromResponse(model.api, json);
 	const choices = parsePredictionChoices(reply);
-	if (choices.length === 0) return undefined;
+	if (choices.length === 0) {
+		logDiagnostic(`empty: ${model.provider}/${model.id} HTTP 200 (${latencyMs}ms) rawReplyLen=${reply.length}`);
+		return undefined;
+	}
 
-	return { choices, modelLabel: model.id };
+	logDiagnostic(`ok: ${model.provider}/${model.id} (${latencyMs}ms) choices=${choices.length}`);
+	return { choices, modelLabel: model.id, latencyMs };
 }

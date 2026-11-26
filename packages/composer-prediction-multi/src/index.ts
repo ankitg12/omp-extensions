@@ -11,8 +11,10 @@ import {
 	WIDGET_KEY,
 } from "./helpers";
 import {
+	defaultLogPath,
 	fetchFastPredictions,
 	getConfiguredModelSpec,
+	logDiagnostic,
 	type ModelRegistryLike,
 	resolvePredictionModel,
 	saveConfig,
@@ -68,7 +70,10 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 				pi.appendEntry(CUSTOM_ENTRY_TYPE, { choices: result.choices, model: result.modelLabel });
 				showSuggestionsWidget(ctx, result.choices, result.modelLabel);
 			})
-			.catch(() => {
+			.catch(err => {
+				if (!controller.signal.aborted) {
+					logDiagnostic(`exception: ${modelSpec}: ${String(err)}`);
+				}
 				if (lastPredictedAnchor === anchor) lastPredictedAnchor = undefined;
 			})
 			.finally(() => {
@@ -264,11 +269,38 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("pm", {
-		description: "Configure optional fast prediction model (/pm <model|off>)",
+		description: "Configure optional fast prediction model (/pm <model|off|test>)",
 		handler: async (args, ctx) => {
 			const arg = args.trim();
 			const registry = ctx.modelRegistry as unknown as ModelRegistryLike;
 			const available = registry.getAvailable();
+
+			if (arg.toLowerCase() === "test") {
+				const spec = getConfiguredModelSpec();
+				if (!spec) {
+					ctx.ui.notify("No custom prediction model configured (run /pm <model> first).", "info");
+					return;
+				}
+				ctx.ui.notify(`Testing prediction model ${spec}…`, "info");
+				try {
+					const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
+					const result = await fetchFastPredictions(registry, spec, entries);
+					if (!result || result.choices.length === 0) {
+						ctx.ui.notify(`Prediction test returned no choices. See ${defaultLogPath()}`, "warning");
+						return;
+					}
+					pi.appendEntry(CUSTOM_ENTRY_TYPE, { choices: result.choices, model: result.modelLabel });
+					showSuggestionsWidget(ctx, result.choices, result.modelLabel);
+					ctx.ui.notify(
+						`OK: ${result.choices.length} suggestions via ${result.modelLabel} (${result.latencyMs ?? 0}ms).`,
+						"info",
+					);
+				} catch (err) {
+					logDiagnostic(`test exception: ${spec}: ${String(err)}`);
+					ctx.ui.notify(`Prediction test failed: ${String(err)}`, "error");
+				}
+				return;
+			}
 
 			if (arg.toLowerCase() === "off") {
 				saveConfig({});

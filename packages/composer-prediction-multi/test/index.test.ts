@@ -19,6 +19,7 @@ import {
 	buildConversationTail,
 	buildPredictionRequest,
 	defaultConfigPath,
+	defaultLogPath,
 	extractReplyTextFromResponse,
 	loadConfig,
 	resolvePredictionModel,
@@ -172,13 +173,36 @@ describe("fast-model predictor helpers", () => {
 		).toBe("x\ny");
 	});
 
-	test("defaultConfigPath follows XDG Base Directory Specification", () => {
+	test("defaultConfigPath and defaultLogPath follow XDG Base Directory Specification", () => {
 		expect(defaultConfigPath({ XDG_CONFIG_HOME: "/tmp/custom-xdg" })).toBe(
 			"/tmp/custom-xdg/omp/composer-prediction-multi.json",
 		);
 		expect(defaultConfigPath({})).toBe(
 			path.join(os.homedir(), ".config", "omp", "composer-prediction-multi.json"),
 		);
+		expect(defaultLogPath({ XDG_STATE_HOME: "/tmp/custom-state" })).toBe(
+			"/tmp/custom-state/omp/composer-prediction-multi.log",
+		);
+		expect(defaultLogPath({})).toBe(
+			path.join(os.homedir(), ".local", "state", "omp", "composer-prediction-multi.log"),
+		);
+	});
+
+	test("buildPredictionRequest adds low reasoning effort only for reasoning openai-responses models", () => {
+		const reasoningReq = buildPredictionRequest(
+			{ id: "fast-reason", provider: "p", api: "openai-responses", baseUrl: "https://ex.test/v1", reasoning: true },
+			"User: hi",
+			{ "api-key": "k" },
+		);
+		expect(reasoningReq?.body.max_output_tokens).toBe(512);
+		expect(reasoningReq?.body.reasoning).toEqual({ effort: "low" });
+
+		const plainReq = buildPredictionRequest(
+			{ id: "fast-plain", provider: "p", api: "openai-responses", baseUrl: "https://ex.test/v1" },
+			"User: hi",
+			{ "api-key": "k" },
+		);
+		expect(plainReq?.body.reasoning).toBeUndefined();
 	});
 
 	test("loadConfig and saveConfig round-trip cleanly", () => {
