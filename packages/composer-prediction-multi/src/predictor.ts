@@ -10,11 +10,14 @@ const DEFAULT_MAX_COMPACTION_SUMMARY_CHARS = 2_500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
 
 export const SYSTEM_PROMPT = [
-	"Predict the user's next 4 most likely short, actionable follow-up messages based on the recent conversation.",
-	"Output up to 4 distinct single-line messages, one per line, most likely first.",
-	"Do not number, bullet, quote, or add any preamble or explanation.",
-	"If there is no clear follow-up, output NO_PREDICTION.",
-].join(" ");
+	"Predict 2 to 4 short, distinct next messages the USER at the keyboard will type next in this conversation.",
+	"CRITICAL: You are NOT the assistant. NEVER answer the user's earlier question or explain how to do something.",
+	"Write strictly as the user following up on the latest Assistant reply: approve, test, redirect, ask for the next step, or report a result.",
+	"Match the user's terse voice and short length (usually under 18 words each).",
+	"Make each line a different next intent, never a rewording of another line.",
+	"Output ONLY the suggested user messages, one per line. No numbering, bullets, quotes, markdown, or preamble.",
+	"If you have no confident guess, reply exactly: NO_PREDICTION",
+].join("\n");
 
 export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
 
@@ -245,6 +248,7 @@ export function buildPredictionRequest(
 		lowerKeys.has("api-key");
 
 	const usableKey = apiKey && apiKey !== "none" ? apiKey : undefined;
+	const userInput = `<conversation>\n${tail}\n</conversation>\n\nPredict 2 to 4 short messages the USER will type next (one per line, no numbering, no markdown):`;
 
 	if (model.api === "anthropic-messages") {
 		if (!hasAuth && usableKey) headers["x-api-key"] = usableKey;
@@ -256,7 +260,7 @@ export function buildPredictionRequest(
 				model: model.id,
 				max_tokens: maxTokens,
 				system: SYSTEM_PROMPT,
-				messages: [{ role: "user", content: tail }],
+				messages: [{ role: "user", content: userInput }],
 			},
 		};
 	}
@@ -267,7 +271,7 @@ export function buildPredictionRequest(
 		const body: Record<string, unknown> = {
 			model: model.id,
 			instructions: SYSTEM_PROMPT,
-			input: tail,
+			input: userInput,
 			max_output_tokens: maxTokens,
 		};
 		if (model.reasoning) {
@@ -289,7 +293,7 @@ export function buildPredictionRequest(
 			max_tokens: maxTokens,
 			messages: [
 				{ role: "system", content: SYSTEM_PROMPT },
-				{ role: "user", content: tail },
+				{ role: "user", content: userInput },
 			],
 		},
 	};
