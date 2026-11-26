@@ -28,6 +28,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 
 	let removeKeyHandler: (() => void) | undefined;
 	let pickerOpen = false;
+	let pickerAbort: AbortController | undefined;
 	let widgetVisible = false;
 	let pendingPredictionAbort: AbortController | undefined;
 	let lastPredictedAnchor: string | undefined;
@@ -35,6 +36,12 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	const cancelPendingPrediction = (): void => {
 		pendingPredictionAbort?.abort();
 		pendingPredictionAbort = undefined;
+	};
+
+	const closePicker = (): void => {
+		pickerAbort?.abort();
+		pickerAbort = undefined;
+		pickerOpen = false;
 	};
 
 	const predictionAnchorKey = (entries: readonly SessionEntryLike[]): string => {
@@ -107,7 +114,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		choices: readonly string[],
 		sourceModel?: string,
 	): void => {
-		if (!ctx.hasUI) return;
+		if (!ctx.hasUI || pickerOpen) return;
 		const lines = renderSuggestionsWidget(choices, sourceModel);
 		widgetVisible = Boolean(lines);
 		ctx.ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
@@ -136,19 +143,24 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		}
 
 		pickerOpen = true;
+		const controller = new AbortController();
+		pickerAbort = controller;
 		try {
-			const res = await ctx.ui.askDialog([
-				{
-					id: "predictions",
-					header: "Next prompt",
-					question: "Select one or more suggested prompts (Space to toggle, Enter to insert):",
-					multi: true,
-					options: [
-						{ label: selectAllOptionLabel(choices.length), description: "Include every suggestion below" },
-						...choices.map(choice => ({ label: choice })),
-					],
-				},
-			]);
+			const res = await ctx.ui.askDialog(
+				[
+					{
+						id: "predictions",
+						header: "Next prompt",
+						question: "Select one or more suggested prompts (Space toggle, Enter insert, Esc×2 close):",
+						multi: true,
+						options: [
+							{ label: selectAllOptionLabel(choices.length), description: "Include every suggestion below" },
+							...choices.map(choice => ({ label: choice })),
+						],
+					},
+				],
+				{ signal: controller.signal },
+			);
 			if (!res || res.kind !== "submit") return;
 			const answer = res.results[0];
 			if (!answer) return;
@@ -158,6 +170,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 
 			ctx.ui.setEditorText(mergeIntoComposer(ctx.ui.getEditorText(), choices, picked));
 		} finally {
+			if (pickerAbort === controller) pickerAbort = undefined;
 			pickerOpen = false;
 		}
 	};
@@ -177,6 +190,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry" | "isIdle">,
 	): void => {
 		cancelPendingPrediction();
+		closePicker();
 		if (!ctx.hasUI) return;
 		removeKeyHandler?.();
 		removeKeyHandler = ctx.ui.composer.addKeyHandler(key => {
@@ -202,9 +216,15 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 					return true;
 				}
 			}
-			if (key.id === "escape" && widgetVisible) {
-				hideWidget(ctx);
-				return true;
+			if (key.id === "escape") {
+				if (pickerAbort) {
+					closePicker();
+					return true;
+				}
+				if (widgetVisible) {
+					hideWidget(ctx);
+					return true;
+				}
 			}
 			return false;
 		});
@@ -245,6 +265,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 
 	pi.on("agent_start", (_event, ctx) => {
 		cancelPendingPrediction();
+		closePicker();
 		hideWidget(ctx);
 	});
 

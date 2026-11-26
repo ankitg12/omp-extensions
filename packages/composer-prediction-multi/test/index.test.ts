@@ -399,6 +399,22 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 		expect(keyHandler?.({ id: "escape", kind: "press" })).toBe(true);
 		events.get("auto_compaction_end")?.({ aborted: true, willRetry: false }, ctx);
 		expect(widgetLines).toBeUndefined();
+
+		// Esc aborts an open askDialog via its AbortSignal
+		let capturedSignal: AbortSignal | undefined;
+		const dialogGate = Promise.withResolvers<unknown>();
+		ctx.ui.askDialog = async (_qs: unknown, opts?: { signal?: AbortSignal }) => {
+			capturedSignal = opts?.signal;
+			return await dialogGate.promise;
+		};
+		events.get("session_compact")?.({}, ctx);
+		editorText = "";
+		expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(true);
+		expect(capturedSignal?.aborted).toBe(false);
+		expect(keyHandler?.({ id: "escape", kind: "press" })).toBe(true);
+		expect(capturedSignal?.aborted).toBe(true);
+		dialogGate.resolve(undefined);
+		await Promise.resolve();
 		} finally {
 			if (prevEnv === undefined) delete process.env.OMP_PREDICTION_MODEL;
 			else process.env.OMP_PREDICTION_MODEL = prevEnv;
