@@ -20,8 +20,12 @@ import {
 	buildPredictionRequest,
 	defaultConfigPath,
 	defaultLogPath,
+	type EphemeralTurnRunner,
 	extractReplyTextFromResponse,
+	fetchNativePredictions,
+	isNativeModelSpec,
 	loadConfig,
+	NATIVE_PREDICTION_PROMPT,
 	resolvePredictionModel,
 	saveConfig,
 } from "../src/predictor";
@@ -444,6 +448,144 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 		} finally {
 			if (prevEnv === undefined) delete process.env.OMP_PREDICTION_MODEL;
 			else process.env.OMP_PREDICTION_MODEL = prevEnv;
+		}
+	});
+});
+
+describe("native ephemeral-turn prediction mode", () => {
+	test("isNativeModelSpec matches native case-insensitively", () => {
+		expect(isNativeModelSpec("native")).toBe(true);
+		expect(isNativeModelSpec(" NATIVE ")).toBe(true);
+		expect(isNativeModelSpec("amd-gpt/gpt-6-luna")).toBe(false);
+		expect(isNativeModelSpec(undefined)).toBe(false);
+	});
+
+	test("fetchNativePredictions preserves prompt cache options, parses choices, and retries once", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cpm-native-"));
+		const cfgPath = path.join(tmpDir, "config.json");
+		saveConfig({ model: "native", requestTimeoutMs: 5_000, maxRetries: 1 }, cfgPath);
+
+		const calls: Array<Record<string, unknown>> = [];
+		let attempt = 0;
+		const runner: EphemeralTurnRunner = async options => {
+			calls.push(options as unknown as Record<string, unknown>);
+			attempt += 1;
+			if (attempt === 1) throw new Error("transient gateway 503");
+			return {
+				replyText: "run the tests\ncommit this change\ncheck cache read logs",
+				assistantMessage: {
+					model: "gemini-4-neon",
+					provider: "amd-gemini",
+					usage: { input: 180, cacheRead: 42_000, output: 24 },
+				},
+			};
+		};
+
+		const entries: SessionEntryLike[] = [
+			{ type: "message", id: "u1", message: { role: "user", content: "implement B" } },
+			{ type: "message", id: "a1", message: { role: "assistant", content: "Done." } },
+		];
+		let retried = 0;
+		const res = await fetchNativePredictions(runner, entries, undefined, () => {
+			retried += 1;
+		}, cfgPath);
+
+		expect(retried).toBe(1);
+		expect(calls).toHaveLength(2);
+		expect(calls[0]?.promptText).toBe(NATIVE_PREDICTION_PROMPT);
+		expect(calls[0]?.minimizeEffort).toBe(true);
+		expect(calls[0]?.purpose).toBe("composer-prediction");
+		expect("maxTokens" in (calls[0] ?? {})).toBe(false);
+		expect("tools" in (calls[0] ?? {})).toBe(false);
+		expect(res?.choices).toEqual(["run the tests", "commit this change", "check cache read logs"]);
+		expect(res?.modelLabel).toBe("native · gemini-4-neon");
+		expect(res?.cacheRead).toBe(42_000);
+
+		// Empty session skips without calling runEphemeralTurn
+		const emptyRes = await fetchNativePredictions(runner, [], undefined, undefined, cfgPath);
+		expect(emptyRes).toBeUndefined();
+		expect(calls).toHaveLength(2);
+	});
+
+	test("/pm native, /pm test, agent_end, and /pm off persist and clear config properly", async () => {
+		const prevXdg = process.env.XDG_CONFIG_HOME;
+		const prevModel = process.env.OMP_PREDICTION_MODEL;
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cpm-xdg-"));
+		process.env.XDG_CONFIG_HOME = tmpDir;
+		delete process.env.OMP_PREDICTION_MODEL;
+
+		try {
+			const events = new Map<string, (ev: unknown, ctx: unknown) => void>();
+			const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
+			const appended: Array<{ type: string; data: unknown }> = [];
+			let nextAppendGate: PromiseWithResolvers<void> | undefined;
+			const notices: string[] = [];
+			let widgetLines: string[] | undefined;
+
+			const pi = {
+				setLabel: () => {},
+				on: (name: string, fn: (ev: unknown, ctx: unknown) => void) => events.set(name, fn),
+				registerCommand: (name: string, spec: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
+					commands.set(name, spec.handler),
+				appendEntry: (type: string, data: unknown) => {
+					appended.push({ type, data });
+					nextAppendGate?.resolve();
+				},
+			};
+			composerPredictionMulti(pi as never);
+
+			const entries: SessionEntryLike[] = [
+				{ type: "message", id: "u1", message: { role: "user", content: "status?" } },
+				{ type: "message", id: "a1", message: { role: "assistant", content: "All tests pass." } },
+			];
+			const ctx = {
+				hasUI: true,
+				isIdle: () => true,
+				modelRegistry: { getAvailable: () => [] },
+				sessionManager: { getEntries: () => entries },
+				runEphemeralTurn: async () => ({
+					replyText: "push the branch\nopen a PR",
+					assistantMessage: {
+						model: "gemini-4-neon",
+						usage: { input: 90, cacheRead: 15_000, output: 12 },
+					},
+				}),
+				ui: {
+					composer: { addKeyHandler: () => () => {} },
+					setWidget: (_k: string, lines: string[] | undefined) => {
+						widgetLines = lines;
+					},
+					setStatus: () => {},
+					notify: (msg: string) => notices.push(msg),
+					getEditorText: () => "",
+					setEditorText: () => {},
+				},
+			};
+
+			await commands.get("pm")?.("native", ctx);
+			expect(loadConfig(defaultConfigPath()).model).toBe("native");
+
+			await commands.get("pm")?.("test", ctx);
+			expect(notices.at(-1)).toContain("via native · gemini-4-neon");
+			expect(notices.at(-1)).toContain("cacheRead=15,000");
+			expect(widgetLines?.[0]).toContain("Suggestions (2) via native · gemini-4-neon");
+			expect(appended.at(-1)?.type).toBe(CUSTOM_ENTRY_TYPE);
+
+			// agent_end triggers native prediction on a fresh anchor
+			entries.push({ type: "message", id: "a2", message: { role: "assistant", content: "Next step done." } });
+			nextAppendGate = Promise.withResolvers<void>();
+			events.get("agent_end")?.({}, ctx);
+			await nextAppendGate.promise;
+			expect(appended.length).toBeGreaterThanOrEqual(2);
+
+			// /pm off removes model from saved config
+			await commands.get("pm")?.("off", ctx);
+			expect(loadConfig(defaultConfigPath()).model).toBeUndefined();
+		} finally {
+			if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+			else process.env.XDG_CONFIG_HOME = prevXdg;
+			if (prevModel === undefined) delete process.env.OMP_PREDICTION_MODEL;
+			else process.env.OMP_PREDICTION_MODEL = prevModel;
 		}
 	});
 });

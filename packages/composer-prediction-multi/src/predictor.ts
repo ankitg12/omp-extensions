@@ -8,7 +8,23 @@ const DEFAULT_MAX_TAIL_CHARS = 6_000;
 const DEFAULT_MAX_MSG_CHARS = 1_500;
 const DEFAULT_MAX_COMPACTION_SUMMARY_CHARS = 2_500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 12_000;
+const DEFAULT_NATIVE_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRIES = 1;
+
+export const NATIVE_MODEL_SPEC = "native";
+
+export const NATIVE_PREDICTION_PROMPT = [
+	"<composer-prediction>",
+	"Predict the user's next message in this conversation. Reply with up to 4 different messages they might send next, one per line, most likely first, each exactly as the user would type it.",
+	"- Write as the user: their voice, language, tone, and typical length, judged only from messages they typed themselves. Mirror how they phrase requests.",
+	"- Follow up on the latest assistant reply: approve, redirect, ask for the next step, or report a result.",
+	"- Make each line a different next step or intent, never a rewording of another line. Include only plausible ones; fewer lines is fine.",
+	"- One message per line. No numbering, bullets, quotes, preamble, or markdown.",
+	"- Keep each short; usually under 20 words.",
+	'- The user is the person at the keyboard. Messages attributed to another agent, session, or tool are relayed, not theirs: `<irc>` blocks, and pasted notes headed with a sender (e.g. "Note from the build session: …", "From LEAD: …"). Never predict a relay or write in its sender\'s voice.',
+	"- No confident guess: reply exactly NO_PREDICTION",
+	"</composer-prediction>",
+].join("\n");
 
 export const SYSTEM_PROMPT = [
 	"Predict 2 to 4 short, distinct next messages the USER at the keyboard will type next in this conversation.",
@@ -58,6 +74,37 @@ export interface ModelRegistryLike {
 	getApiKey(model: RegistryModelLike): Promise<string | undefined>;
 	resolveModelHeaders?(model: RegistryModelLike, signal?: AbortSignal): Promise<Record<string, string> | undefined>;
 	getProviderHeaders?(provider: string): Promise<Record<string, string> | undefined>;
+}
+
+export interface EphemeralTurnResultLike {
+	readonly replyText: string;
+	readonly assistantMessage?: {
+		readonly model?: string;
+		readonly provider?: string;
+		readonly usage?: {
+			readonly input?: number;
+			readonly cacheRead?: number;
+			readonly output?: number;
+		};
+	};
+}
+
+export type EphemeralTurnRunner = (options: {
+	promptText: string;
+	minimizeEffort?: boolean;
+	purpose?: string;
+	signal?: AbortSignal;
+}) => Promise<EphemeralTurnResultLike>;
+
+export interface PredictionResult {
+	choices: string[];
+	modelLabel: string;
+	latencyMs?: number;
+	cacheRead?: number;
+}
+
+export function isNativeModelSpec(spec: string | undefined): boolean {
+	return spec?.trim().toLowerCase() === NATIVE_MODEL_SPEC;
 }
 
 export function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -352,7 +399,7 @@ export async function fetchFastPredictions(
 	entries: readonly SessionEntryLike[],
 	signal?: AbortSignal,
 	onRetry?: (attempt: number) => void,
-): Promise<{ choices: string[]; modelLabel: string; latencyMs?: number } | undefined> {
+): Promise<PredictionResult | undefined> {
 	const t0 = performance.now();
 	const model =
 		resolvePredictionModel(registry.getAvailable(), spec) ??
@@ -471,4 +518,79 @@ export async function fetchFastPredictions(
 
 	logDiagnostic(`ok: ${model.provider}/${model.id} (${latencyMs}ms) choices=${choices.length}`);
 	return { choices, modelLabel: model.id, latencyMs };
+}
+
+/**
+ * Run predictions via OMP's `runEphemeralTurn` against the active session model,
+ * keeping the session system prompt, tool catalog, and reasoning parameters intact
+ * so providers serve the request from the prompt cache.
+ */
+export async function fetchNativePredictions(
+	runEphemeralTurn: EphemeralTurnRunner,
+	entries: readonly SessionEntryLike[],
+	signal?: AbortSignal,
+	onRetry?: (attempt: number) => void,
+	configPath = defaultConfigPath(),
+): Promise<PredictionResult | undefined> {
+	const hasContext = entries.some(e => e?.type === "message" || e?.type === "compaction");
+	if (!hasContext) {
+		logDiagnostic(`skip: native empty session (${entries.length} entries)`);
+		return undefined;
+	}
+
+	const t0 = performance.now();
+	const cfg = loadConfig(configPath);
+	const timeoutMs = cfg.requestTimeoutMs ?? DEFAULT_NATIVE_REQUEST_TIMEOUT_MS;
+	const maxRetries = cfg.maxRetries ?? DEFAULT_MAX_RETRIES;
+
+	let result: EphemeralTurnResultLike | undefined;
+	let lastErr: unknown;
+	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		if (signal?.aborted) return undefined;
+		if (attempt > 0) {
+			logDiagnostic(`retry #${attempt}: native`);
+			onRetry?.(attempt);
+		}
+		const timeout = AbortSignal.timeout(timeoutMs);
+		const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		try {
+			// Omit `maxTokens` and `tools: false` so provider prompt-cache keys stay identical to the main turn.
+			result = await runEphemeralTurn({
+				promptText: NATIVE_PREDICTION_PROMPT,
+				minimizeEffort: true,
+				purpose: "composer-prediction",
+				signal: combinedSignal,
+			});
+			break;
+		} catch (err) {
+			if (signal?.aborted) throw err;
+			lastErr = err;
+			if (attempt < maxRetries) continue;
+			throw err;
+		}
+	}
+
+	if (!result) {
+		throw lastErr ?? new Error("Native prediction request failed");
+	}
+
+	const latencyMs = Math.round(performance.now() - t0);
+	const reply = result.replyText ?? "";
+	const choices = parsePredictionChoices(reply);
+	const activeModel = result.assistantMessage?.model?.trim();
+	const modelLabel = activeModel ? `${NATIVE_MODEL_SPEC} · ${activeModel}` : NATIVE_MODEL_SPEC;
+	const cacheRead = result.assistantMessage?.usage?.cacheRead;
+	const inputTokens = result.assistantMessage?.usage?.input;
+
+	if (choices.length === 0) {
+		logDiagnostic(
+			`empty: ${modelLabel} (${latencyMs}ms, cacheRead=${cacheRead ?? 0}, input=${inputTokens ?? 0}) rawReplyLen=${reply.length}`,
+		);
+		return undefined;
+	}
+
+	logDiagnostic(
+		`ok: ${modelLabel} (${latencyMs}ms, cacheRead=${cacheRead ?? 0}, input=${inputTokens ?? 0}) choices=${choices.length}`,
+	);
+	return { choices, modelLabel, latencyMs, cacheRead };
 }

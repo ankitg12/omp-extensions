@@ -12,10 +12,14 @@ import {
 } from "./helpers";
 import {
 	defaultLogPath,
+	type EphemeralTurnRunner,
 	fetchFastPredictions,
+	fetchNativePredictions,
 	getConfiguredModelSpec,
+	isNativeModelSpec,
 	logDiagnostic,
 	type ModelRegistryLike,
+	NATIVE_MODEL_SPEC,
 	resolvePredictionModel,
 	saveConfig,
 } from "./predictor";
@@ -67,7 +71,9 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	};
 
 	const triggerFastPrediction = (
-		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry">,
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry"> & {
+			runEphemeralTurn?: EphemeralTurnRunner;
+		},
 	): void => {
 		if (!ctx.hasUI) return;
 		const modelSpec = getConfiguredModelSpec();
@@ -76,6 +82,11 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
 		const anchor = predictionAnchorKey(entries);
 		if (anchor === lastPredictedAnchor) return;
+		const nativeMode = isNativeModelSpec(modelSpec);
+		if (nativeMode && typeof ctx.runEphemeralTurn !== "function") {
+			logDiagnostic("skip: native mode requested but ctx.runEphemeralTurn is unavailable");
+			return;
+		}
 		lastPredictedAnchor = anchor;
 
 		cancelPendingPrediction();
@@ -84,9 +95,14 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		const registry = ctx.modelRegistry as unknown as ModelRegistryLike;
 
 		setStatusPill(ctx, "💡 predicting…");
-		void fetchFastPredictions(registry, modelSpec, entries, controller.signal, () => {
+		const onRetry = () => {
 			if (!controller.signal.aborted) setStatusPill(ctx, "💡 retrying…");
-		})
+		};
+		const request = nativeMode
+			? fetchNativePredictions(ctx.runEphemeralTurn as EphemeralTurnRunner, entries, controller.signal, onRetry)
+			: fetchFastPredictions(registry, modelSpec, entries, controller.signal, onRetry);
+
+		void request
 			.then(result => {
 				if (controller.signal.aborted) return;
 				if (!result || result.choices.length === 0) {
@@ -109,7 +125,9 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	};
 
 	const handlePostCompaction = (
-		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry" | "isIdle">,
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry" | "isIdle"> & {
+			runEphemeralTurn?: EphemeralTurnRunner;
+		},
 	): void => {
 		const saved = getPredictionSet(ctx);
 		showSuggestionsWidget(ctx, saved.choices, saved.sourceModel);
@@ -143,7 +161,9 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	};
 
 	const openCheckboxPicker = async (
-		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry">,
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry"> & {
+			runEphemeralTurn?: EphemeralTurnRunner;
+		},
 	): Promise<void> => {
 		if (!ctx.hasUI || pickerOpen) return;
 		const { choices } = getPredictionSet(ctx);
@@ -209,7 +229,9 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	};
 
 	const attachComposer = (
-		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry" | "isIdle">,
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry" | "isIdle"> & {
+			runEphemeralTurn?: EphemeralTurnRunner;
+		},
 	): void => {
 		cancelPendingPrediction();
 		closePicker();
@@ -333,7 +355,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("pm", {
-		description: "Configure optional fast prediction model (/pm <model|off|test>)",
+		description: "Configure prediction model (/pm <native|model|off|test>)",
 		handler: async (args, ctx) => {
 			const arg = args.trim();
 			const registry = ctx.modelRegistry as unknown as ModelRegistryLike;
@@ -342,21 +364,36 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 			if (arg.toLowerCase() === "test") {
 				const spec = getConfiguredModelSpec();
 				if (!spec) {
-					ctx.ui.notify("No custom prediction model configured (run /pm <model> first).", "info");
+					ctx.ui.notify("No prediction model configured (run /pm native or /pm <model> first).", "info");
 					return;
 				}
 				ctx.ui.notify(`Testing prediction model ${spec}…`, "info");
 				try {
 					const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
-					const result = await fetchFastPredictions(registry, spec, entries);
+					let result;
+					if (isNativeModelSpec(spec)) {
+						const runner =
+							"runEphemeralTurn" in ctx && typeof ctx.runEphemeralTurn === "function"
+								? (ctx.runEphemeralTurn as EphemeralTurnRunner)
+								: undefined;
+						if (!runner) {
+							ctx.ui.notify("ctx.runEphemeralTurn is unavailable in this OMP version.", "error");
+							return;
+						}
+						result = await fetchNativePredictions(runner, entries);
+					} else {
+						result = await fetchFastPredictions(registry, spec, entries);
+					}
 					if (!result || result.choices.length === 0) {
 						ctx.ui.notify(`Prediction test returned no choices. See ${defaultLogPath()}`, "warning");
 						return;
 					}
 					pi.appendEntry(CUSTOM_ENTRY_TYPE, { choices: result.choices, model: result.modelLabel });
 					showSuggestionsWidget(ctx, result.choices, result.modelLabel);
+					const cacheSuffix =
+						typeof result.cacheRead === "number" ? `, cacheRead=${result.cacheRead.toLocaleString()}` : "";
 					ctx.ui.notify(
-						`OK: ${result.choices.length} suggestions via ${result.modelLabel} (${result.latencyMs ?? 0}ms).`,
+						`OK: ${result.choices.length} suggestions via ${result.modelLabel} (${result.latencyMs ?? 0}ms${cacheSuffix}).`,
 						"info",
 					);
 				} catch (err) {
@@ -367,9 +404,15 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 			}
 
 			if (arg.toLowerCase() === "off") {
-				saveConfig({});
+				saveConfig({ model: undefined });
 				cancelPendingPrediction();
 				ctx.ui.notify("Custom prediction model disabled (using OMP built-in predictions).", "info");
+				return;
+			}
+
+			if (isNativeModelSpec(arg)) {
+				saveConfig({ model: NATIVE_MODEL_SPEC });
+				ctx.ui.notify("Prediction model set to native (session model with prompt-cache hits, persisted).", "info");
 				return;
 			}
 
@@ -388,16 +431,20 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 			if (!ctx.hasUI) return;
 			const current = getConfiguredModelSpec();
 			const offLabel = "off — use OMP built-in predictions";
+			const nativeLabel = "native — session model via runEphemeralTurn (prompt-cache hit)";
 			const modelLabels = available.map(m => `${m.provider}/${m.id}`);
 			const picked = await ctx.ui.select(
 				`Prediction model (current: ${current ?? "built-in"})`,
-				[offLabel, ...modelLabels],
+				[nativeLabel, offLabel, ...modelLabels],
 			);
 			if (!picked) return;
 			if (picked === offLabel) {
-				saveConfig({});
+				saveConfig({ model: undefined });
 				cancelPendingPrediction();
 				ctx.ui.notify("Custom prediction model disabled (using OMP built-in predictions).", "info");
+			} else if (picked === nativeLabel) {
+				saveConfig({ model: NATIVE_MODEL_SPEC });
+				ctx.ui.notify("Prediction model set to native (session model with prompt-cache hits, persisted).", "info");
 			} else {
 				saveConfig({ model: picked });
 				ctx.ui.notify(`Prediction model set to ${picked} (persisted).`, "info");
