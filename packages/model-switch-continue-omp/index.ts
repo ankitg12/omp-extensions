@@ -1,6 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { matchesKey } from "@oh-my-pi/pi-tui";
 import { buildPrompt, loadPromptConfig } from "./prompt.ts";
+
+// Match Ctrl+P across legacy (\x10), Kitty keyboard protocol (\x1b[112;5u / press+repeat), and modifyOtherKeys (\x1b[27;5;112~).
+export function isCtrlP(data: string): boolean {
+	if (data === "\x10") return true;
+	if (/^\x1b\[112(?::\d+)*;5(?::[12])?u$/.test(data)) return true;
+	if (/^\x1b\[27;5;112~$/.test(data)) return true;
+	return false;
+}
 
 type Timer = NodeJS.Timeout;
 const QUIET_MS = 800;
@@ -52,7 +59,7 @@ export default function modelSwitchContinue(pi: ExtensionAPI): void {
 		unsubscribe = undefined;
 		if (ctx.mode !== "tui" || !ctx.hasUI) return;
 		unsubscribe = ctx.ui.onTerminalInput(data => {
-			const isCycle = matchesKey(data, "ctrl+p");
+			const isCycle = isCtrlP(data);
 			if (!isCycle) {
 				if (armed) cancel();
 				return;

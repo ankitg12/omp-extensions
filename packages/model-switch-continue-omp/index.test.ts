@@ -1,13 +1,21 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import extension, { isCtrlP } from "./index.ts";
 import { DEFAULT_PROMPT, DEFAULT_SWITCH_CONTEXT } from "./prompt.ts";
 
-mock.module("@oh-my-pi/pi-tui", () => ({ matchesKey: (data: string, key: string) => key === "ctrl+p" && data === "\x10" }));
-// Load after the mock so the test isolates the extension from OMP's bundled TUI.
-const { default: extension } = await import("./index.ts");
+test("isCtrlP matches legacy, Kitty press/repeat, and modifyOtherKeys Ctrl+P", () => {
+	expect(isCtrlP("\x10")).toBe(true);
+	expect(isCtrlP("\x1b[112;5u")).toBe(true);
+	expect(isCtrlP("\x1b[112;5:1u")).toBe(true);
+	expect(isCtrlP("\x1b[112;5:2u")).toBe(true);
+	expect(isCtrlP("\x1b[27;5;112~")).toBe(true);
+	expect(isCtrlP("\x1b[112;5:3u")).toBe(false);
+	expect(isCtrlP("\x1b[112;6u")).toBe(false);
+	expect(isCtrlP("p")).toBe(false);
+});
 
 type Entry = { id: string; type: string; model?: string; role?: string; message?: { role: string } };
 interface FakeTimer { fn: () => void; delay: number; cancelled: boolean }
