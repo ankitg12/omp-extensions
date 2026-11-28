@@ -56,7 +56,7 @@ interface SuggesterConfig {
 
 const DEFAULT_WRAP =
 	"🔄 **Suggestion** — a 30-second pause invited\n\n{item}\n\n" +
-	"*If this shifts something, say so and we'll adjust. Otherwise continue — no analysis needed.*";
+	"*Before your next tool call, write one line: `SHIFT: <what changes>` or `KEEP: <why not>`.*";
 
 const CONFIG_PATH = join(homedir(), ".omp", "agent", "agent-suggester.json");
 
