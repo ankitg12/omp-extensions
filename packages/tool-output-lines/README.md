@@ -19,11 +19,13 @@ Configure `$XDG_CONFIG_HOME/omp/tool-output-lines.json`, or `~/.config/omp/tool-
 
 ## Recover a long line
 
-In truncate mode, an explicit `read` range automatically uses the wrap budget instead of truncating each line. Request fewer lines to give each more room. A complete line is returned when the selected output fits the visual-row and character budgets. A line larger than the budget is still cut; use another authorized method to read character slices. Native read limits also apply.
+In truncate mode with `allowAgentMode` disabled, an explicit `read` range automatically uses the wrap budget instead of truncating each line. When `allowAgentMode` is enabled, explicit ranges stay in `truncate` so every requested line stays visible; append `:wrap` on a short range to read full long lines. A complete line is returned when the selected output fits the visual-row and character budgets. A line larger than the budget is still cut; use another authorized method to read character slices. Native read limits also apply.
 
 The agent receives the effective settings on its first result for each tool and whenever those settings change. Per-tool overrides and session commands are included.
 
 Set `"allowAgentMode": true` to let the agent choose the mode for an individual read. It appends `:wrap` or `:truncate` after any existing selector, for example `file.ts:10-20:raw:wrap`. The extension removes that suffix before the native read. Both choices use the configured row, width, and character budgets. Set `allowAgentMode` to `false` (the default) to disable the choice; it can also be overridden for `read` under `tools`.
+
+Explicit bounded `:raw:` read ranges also use the wrap budget by default when `allowAgentMode` is enabled. This makes artifact lines readable without removing the visual or character limit; append `:truncate` to select truncation explicitly.
 
 ## Long lines
 

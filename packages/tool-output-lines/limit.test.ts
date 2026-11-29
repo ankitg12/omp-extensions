@@ -122,6 +122,36 @@ describe("long-line modes", () => {
     const text = "x".repeat(120);
     expect(await limitResult({ toolName: "read", input: { path: "/tmp/file:1:raw" }, content: [{ type: "text", text }] }, widthStore, { ...widthLimits, longLines: "truncate" })).toBeUndefined();
   });
+  test("raw explicit range remains readable when allowAgentMode is enabled", async () => {
+    const text = "x".repeat(120);
+    for (const path of ["local://1.log:raw:1-1", "local://1.log:1-1:raw"]) {
+      const event = { toolName: "read", input: { path }, content: [{ type: "text", text }] };
+      expect(await limitResult(event, widthStore, { ...widthLimits, longLines: "truncate", allowAgentMode: true })).toBeUndefined();
+      const output = await limitResult(event, widthStore, { ...widthLimits, longLines: "truncate", allowAgentMode: true }, true);
+      expect(output!.content[0].text).toContain(`${"x".repeat(39)}…`);
+    }
+  });
+  test("raw explicit range cannot bypass visual budgets", async () => {
+    const text = "x".repeat(1000);
+    const output = await limitResult({ toolName: "read", input: { path: "local://1.log:raw:1-1" }, content: [{ type: "text", text }] }, widthStore, { ...widthLimits, longLines: "truncate", allowAgentMode: true });
+    expect(rows(output!.content[0].text!, 40)).toBeLessThanOrEqual(5);
+    expect(output!.content[0].text).toContain("local://1.log");
+  });
+  test("explicit range stays truncated when allowAgentMode is enabled", async () => {
+    const text = Array.from({ length: 4 }, (_, i) => `${i + 1}|${"x".repeat(120)}`).join("\n");
+    const output = await limitResult({ toolName: "read", input: { path: "/tmp/file:1-4" }, content: [{ type: "text", text }] }, widthStore, { ...widthLimits, longLines: "truncate", allowAgentMode: true });
+    const preview = output!.content[0].text!;
+    expect(preview).toContain(`1|${"x".repeat(37)}…`);
+    expect(preview).toContain(`4|${"x".repeat(37)}…`);
+    expect(rows(preview, 40)).toBeLessThanOrEqual(5);
+  });
+  test("wrap notice reports how many lines were actually displayed", async () => {
+    const text = Array.from({ length: 10 }, (_, i) => `${i + 1}|${"w".repeat(150)}`).join("\n");
+    const output = await limitResult({ toolName: "read", input: { path: "/tmp/file:1-10" }, content: [{ type: "text", text }] }, widthStore, { maxLines: 6, maxPreviewChars: 10000, mode: "head", before: 0, after: 0, longLines: "wrap", lineWidth: 100 });
+    const preview = output!.content[0].text!;
+    expect(preview).toContain("[showed 3/10 lines · full output: local://1.log]");
+    expect(rows(preview, 100)).toBeLessThanOrEqual(6);
+  });
   test("an open-ended line selector retains per-line truncation", async () => {
     const text = "x".repeat(120);
     const output = await limitResult({ toolName: "read", input: { path: "/tmp/file:1" }, content: [{ type: "text", text }] }, widthStore, { ...widthLimits, longLines: "truncate" });

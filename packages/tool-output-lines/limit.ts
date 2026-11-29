@@ -119,7 +119,8 @@ export async function limitResult(event: Result, ctx: Context, limits: Limits = 
   const allLines = text.split(/\r?\n/);
   const selector = event.toolName === "read" ? String(event.input?.path ?? event.input?.file_path ?? "").replace(/^[A-Za-z]:/, "").match(/(?::raw)?:(\d+)(?:-(\d+)|\+(\d+))(?::raw)?$|(?::raw:(\d+)|(\d+):raw)$/) : null;
   const explicitInLimit = selector !== null && (selector[1] ? selector[2] ? Number(selector[2]) - Number(selector[1]) + 1 : Number(selector[3]) : 1) <= limits.maxLines + 1;
-  const effectiveLimits = !explicitMode && explicitInLimit && limits.longLines === "truncate" ? { ...limits, longLines: "wrap" as const } : limits;
+  const rawSelector = event.toolName === "read" && /(?:^|:)raw(?::|$)/.test(String(event.input?.path ?? event.input?.file_path ?? ""));
+  const effectiveLimits = !explicitMode && (!limits.allowAgentMode || rawSelector) && explicitInLimit && limits.longLines === "truncate" ? { ...limits, longLines: "wrap" as const } : limits;
   const longLineChanged = effectiveLimits.longLines === "truncate" && allLines.some(line => terminalWidth(line) > (effectiveLimits.lineWidth ?? 120));
   if (visualRows(text, effectiveLimits) <= effectiveLimits.maxLines && text.length <= effectiveLimits.maxPreviewChars && !longLineChanged) return originalDisplay();
   const candidate = event.toolName === "read" ? allLines.at(-1)?.match(/^\[Showing lines .+ of (\d+); (\d+) middle lines \([^\]]+\) elided\..*Read (?:local:\/\/([^\s.\]]+)\.log|artifact:\/\/([^\s\]]+)) for full output\]$/) : null;
@@ -151,16 +152,36 @@ export async function limitResult(event: Result, ctx: Context, limits: Limits = 
   const spillUri = `local://${id}.log`;
   const sampled = limits.mode === "stride" && !explicitInLimit && lines.length > 2 ? sample(lines, limits, startLine, raw) : undefined;
   const widthMode = effectiveLimits.longLines && effectiveLimits.longLines !== "preserve";
-  const sampling = sampled ? `sampled ${sampled.picked.length}/${lines.length} lines` : `${lines.length} lines`;
-  let notice = footer
-    ? `[${sampling} · OMP omitted ${footer[2]} of ${footer[1]} source lines · full output: ${spillUri}]`
-    : continuation ? `[${sampling} · OMP showed ${continuation[1]}-${continuation[2]} of ${continuation[3]} source lines · continue source at :${continuation[4]} · partial result: ${spillUri}]`
-    : sampled ? `[${sampling} · ${spillUri}]` : `[${sampling} · full output: ${spillUri}]`;
-  if (widthMode && !footer && !continuation && visualRows(notice, { ...effectiveLimits, longLines: "wrap" }) >= limits.maxLines) notice = spillUri;
-  const noticeRows = widthMode ? visualRows(notice, { ...effectiveLimits, longLines: "wrap" }) : 1;
-  const preview = widthMode
+  const buildNotice = (shown?: number) => {
+    const sampling = sampled
+      ? `sampled ${sampled.picked.length}/${lines.length} lines`
+      : shown !== undefined && shown < lines.length
+        ? `showed ${shown}/${lines.length} lines`
+        : `${lines.length} lines`;
+    const base = footer
+      ? `[${sampling} · OMP omitted ${footer[2]} of ${footer[1]} source lines · full output: ${spillUri}]`
+      : continuation ? `[${sampling} · OMP showed ${continuation[1]}-${continuation[2]} of ${continuation[3]} source lines · continue source at :${continuation[4]} · partial result: ${spillUri}]`
+      : sampled ? `[${sampling} · ${spillUri}]` : `[${sampling} · full output: ${spillUri}]`;
+    return widthMode && !footer && !continuation && visualRows(base, { ...effectiveLimits, longLines: "wrap" }) >= limits.maxLines ? spillUri : base;
+  };
+  let notice = buildNotice();
+  let noticeRows = widthMode ? visualRows(notice, { ...effectiveLimits, longLines: "wrap" }) : 1;
+  let preview = widthMode
     ? visualPreview(sampled ? sampled.text : lines.join("\n"), effectiveLimits, Math.max(0, effectiveLimits.maxLines - noticeRows))
     : sampled ? sampled.text : lines.slice(0, limits.maxLines - 1).join("\n").slice(0, limits.maxPreviewChars);
+  if (widthMode && !sampled) {
+    const shown = preview === "" ? 0 : preview.split("\n").length;
+    const nextNotice = buildNotice(shown);
+    if (nextNotice !== notice) {
+      notice = nextNotice;
+      const nextRows = visualRows(notice, { ...effectiveLimits, longLines: "wrap" });
+      if (nextRows !== noticeRows) {
+        noticeRows = nextRows;
+        preview = visualPreview(lines.join("\n"), effectiveLimits, Math.max(0, effectiveLimits.maxLines - noticeRows));
+        notice = buildNotice(preview === "" ? 0 : preview.split("\n").length);
+      }
+    }
+  }
   const nonText = event.content.filter(block => block.type !== "text");
   const details = event.details ? { ...event.details } : undefined;
   if (details && event.toolName === "read") {
@@ -307,8 +328,10 @@ export default function toolOutputLines(pi: Pi, settingsPath = configPath) {
       } catch {}
     }
     const { maxLines, allowAgentMode } = await loadLimits(settingsPath, "read");
-    const choices = allowAgentMode ? " To choose the output mode for one read, append :wrap or :truncate to its path; both obey the configured visual budget." : "";
-    const note = `${exactReadNote(maxLines)} For long lines, request a shorter explicit read range: it uses the visual-row budget rather than per-line truncation. A line that exceeds the budget still needs character slicing by another authorized method.${choices}${stride ? `\n\n${strideNote}` : ""}`;
+    const longLineGuidance = allowAgentMode
+      ? "To choose the output mode for one read, append :wrap or :truncate to its path; both obey the configured visual budget. Use :wrap on a short explicit range to see full long lines."
+      : "For long lines, request a shorter explicit read range: it uses the visual-row budget rather than per-line truncation.";
+    const note = `${exactReadNote(maxLines)} ${longLineGuidance} A line that exceeds the budget still needs character slicing by another authorized method.${stride ? `\n\n${strideNote}` : ""}`;
     return { systemPrompt: isArray ? [...(event.systemPrompt as string[]), note] : `${event.systemPrompt}\n\n${note}` };
   });
   pi.registerCommand?.("tool-lines", {
