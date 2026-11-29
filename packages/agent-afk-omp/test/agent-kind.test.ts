@@ -1,15 +1,20 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Subagents have no terminal input, so idle detection would auto-engage AFK and inject
 // an AFK prompt into the subagent. Detection must arm only in kinds listed in `agents`.
 const home = mkdtempSync(join(tmpdir(), "agent-afk-kind-"));
+const configDir = join(home, ".omp", "agent");
+mkdirSync(configDir, { recursive: true });
+writeFileSync(join(configDir, "agent-afk.yml"), "{}\n");
 mock.module("os", () => ({ homedir: () => home }));
 
-// Dynamic import so the os mock is in place before the config path is computed.
+// Dynamic imports are required so the os mock is installed before the modules load.
 const { default: agentAfk } = await import("../agent-afk.ts");
+const { loadConfig } = await import("../afk-state.ts");
+const configPath = join(configDir, "agent-afk.yml");
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 const realSetInterval = globalThis.setInterval;
@@ -52,6 +57,36 @@ function ctx(kind: "main" | "sub", handlers: Record<string, Handler[]>): unknown
 	return { agent: { kind, depth: kind === "main" ? 0 : 1 }, hasUI: kind === "main", ui: handlers.__ui?.[0]?.({}, {}) };
 }
 
+test("loads YAML options and fills omitted defaults", () => {
+	writeFileSync(configPath, "debounceMs: 900000\nagents: [main, sub]\n");
+	try {
+		expect(loadConfig()).toEqual({ debounceMs: 900000, checkIntervalMs: 15000, debug: false, agents: ["main", "sub"] });
+	} finally {
+		writeFileSync(configPath, "{}\n");
+	}
+});
+
+test("fails for missing YAML even if JSON exists", () => {
+	rmSync(configPath);
+	writeFileSync(join(configDir, "agent-afk.json"), "{}");
+	try {
+		expect(() => loadConfig()).toThrow("failed to load");
+	} finally {
+		rmSync(join(configDir, "agent-afk.json"));
+		writeFileSync(configPath, "{}\n");
+	}
+});
+
+test("rejects malformed YAML and invalid settings", () => {
+	try {
+		for (const yaml of ["[", "[]", "debounceMs: 0", "checkIntervalMs: -1", "debug: nope", "agents: [1]", "unknown: true"]) {
+			writeFileSync(configPath, yaml);
+			expect(() => loadConfig()).toThrow();
+		}
+	} finally {
+		writeFileSync(configPath, "{}\n");
+	}
+});
  test("AFK prompt uses the current goals command", async () => {
 	const { commands, messages } = load();
 	await commands.afk.handler("", {

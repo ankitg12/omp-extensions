@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/ankitg12/omp-extensions-pub/packages/agent-afk-omp/agent-afk.schema.json",
+  "title": "agent-afk-omp configuration",
+  "description": "Configuration for the Oh My Pi agent-afk extension (~/.omp/agent/agent-afk.yml).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "debounceMs": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 120000,
+      "description": "Milliseconds without terminal input before automatic AFK engagement while the agent is idle."
+    },
+    "checkIntervalMs": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 15000,
+      "description": "Milliseconds between checks for terminal inactivity."
+    },
+    "debug": {
+      "type": "boolean",
+      "default": false,
+      "description": "Write detailed AFK detection events to the agent-afk log."
+    },
+    "agents": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": ["main"],
+      "description": "Agent kinds that enable automatic AFK detection; an empty array disables it for all kinds."
+    }
+  }
+}

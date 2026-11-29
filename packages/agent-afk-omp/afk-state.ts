@@ -1,14 +1,8 @@
 // Config loading for agent-afk.
 //
-// Config: ~/.omp/agent/agent-afk.json
-// {
-//   "debounceMs": 120000,     // no terminal input for this long -> auto-engage (default 2min)
-//   "checkIntervalMs": 15000, // how often to check elapsed-since-last-input (default 15s)
-//   "debug": false,
-//   "agents": ["main"]        // agent kinds (ctx.agent.kind) that arm AFK detection (default main only)
-// }
+// Config: ~/.omp/agent/agent-afk.yml (see agent-afk.schema.json for options).
 
-import { readFileSync, existsSync } from "fs";
+import { readFileSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
 
@@ -26,20 +20,32 @@ const DEFAULT_CONFIG: AfkConfig = {
 	agents: ["main"],
 };
 
-export function loadConfig(log: (msg: string) => void): AfkConfig {
-	const path = join(homedir(), ".omp", "agent", "agent-afk.json");
-	if (!existsSync(path)) return DEFAULT_CONFIG;
+export function loadConfig(): AfkConfig {
+	const path = join(homedir(), ".omp", "agent", "agent-afk.yml");
+	let raw: unknown;
 	try {
-		const raw: unknown = JSON.parse(readFileSync(path, "utf-8"));
-		if (typeof raw !== "object" || raw === null) return DEFAULT_CONFIG;
-		return {
-			debounceMs: "debounceMs" in raw && typeof raw.debounceMs === "number" ? raw.debounceMs : DEFAULT_CONFIG.debounceMs,
-			checkIntervalMs: "checkIntervalMs" in raw && typeof raw.checkIntervalMs === "number" ? raw.checkIntervalMs : DEFAULT_CONFIG.checkIntervalMs,
-			debug: "debug" in raw && typeof raw.debug === "boolean" ? raw.debug : DEFAULT_CONFIG.debug,
-			agents: "agents" in raw && Array.isArray(raw.agents) ? raw.agents.map(String) : DEFAULT_CONFIG.agents,
-		};
-	} catch (e: unknown) {
-		log(`loadConfig: failed to parse ${path}: ${e instanceof Error ? e.message : String(e)}`);
-		return DEFAULT_CONFIG;
+		raw = Bun.YAML.parse(readFileSync(path, "utf-8"));
+	} catch (error) {
+		throw new Error(`agent-afk: failed to load ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
 	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error(`agent-afk: ${path} must contain a YAML mapping`);
+	}
+	const config = raw as Record<string, unknown>;
+	for (const key of Object.keys(config)) {
+		if (!Object.hasOwn(DEFAULT_CONFIG, key)) throw new Error(`agent-afk: unknown config property '${key}'`);
+	}
+	for (const key of ["debounceMs", "checkIntervalMs"] as const) {
+		const value = config[key];
+		if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value) || value <= 0)) {
+			throw new Error(`agent-afk: '${key}' must be a positive number`);
+		}
+	}
+	if (config.debug !== undefined && typeof config.debug !== "boolean") {
+		throw new Error("agent-afk: 'debug' must be a boolean");
+	}
+	if (config.agents !== undefined && (!Array.isArray(config.agents) || config.agents.some((agent: unknown) => typeof agent !== "string"))) {
+		throw new Error("agent-afk: 'agents' must be an array of strings");
+	}
+	return { ...DEFAULT_CONFIG, ...config } as AfkConfig;
 }

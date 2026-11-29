@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/ankitg12/omp-extensions-pub/packages/agent-suggester-omp/agent-suggester.schema.json",
+  "title": "agent-suggester-omp configuration",
+  "description": "Configuration for the Oh My Pi agent-suggester extension (~/.omp/agent/agent-suggester.yml).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items"],
+  "properties": {
+    "trigger": {
+      "type": "string",
+      "enum": ["turn", "timer"],
+      "default": "timer",
+      "description": "\"turn\" injects via before_agent_start (zero extra turns, skips mid-run steering); \"timer\" sends periodic steers."
+    },
+    "everyNTurns": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 1,
+      "description": "For trigger: \"turn\", injects on turn 1 and every Nth turn thereafter. Set 0 to disable turn-mode injection."
+    },
+    "display": {
+      "type": "boolean",
+      "default": true,
+      "description": "For trigger: \"turn\", controls whether the injected block is rendered in the chat UI."
+    },
+    "picker": {
+      "type": "string",
+      "enum": ["random", "rotate", "all"],
+      "default": "random",
+      "description": "\"all\" formats all items as a bullet list; \"rotate\" round-robins per session; \"random\" picks one."
+    },
+    "wrapWith": {
+      "type": "string",
+      "description": "Template containing {item}. Defaults to \"As you work on this, keep in mind:\\n{item}\" in turn mode."
+    },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Non-empty list of inline guidance strings or ~/path Markdown files (YAML frontmatter stripped)."
+    },
+    "agents": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": ["main"],
+      "description": "Agent kinds (ctx.agent.kind) where the extension activates; subagents stay quiet by default. Set [] to disable."
+    },
+    "debug": {
+      "type": "boolean",
+      "default": false,
+      "description": "Log verbose decision details to ~/.omp/agent/agent-suggester.log."
+    },
+    "intervalMs": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 600000,
+      "description": "Timer interval in milliseconds (trigger: \"timer\" only)."
+    },
+    "clockAlign": {
+      "type": "boolean",
+      "default": false,
+      "description": "Align timer firing to wall-clock boundaries (trigger: \"timer\" only)."
+    },
+    "skipIfIdle": {
+      "type": "boolean",
+      "default": true,
+      "description": "Skip timer fire when no tool calls occurred in the segment (trigger: \"timer\" only)."
+    }
+  }
+}

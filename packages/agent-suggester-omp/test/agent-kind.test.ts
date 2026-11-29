@@ -7,7 +7,7 @@ import { join } from "node:path";
 // Suggestions are for the human watching the main agent; subagents must stay quiet.
 const home = mkdtempSync(join(tmpdir(), "agent-suggester-kind-"));
 mkdirSync(join(home, ".omp", "agent"), { recursive: true });
-writeFileSync(join(home, ".omp", "agent", "agent-suggester.json"), JSON.stringify({ items: ["x"] }));
+writeFileSync(join(home, ".omp", "agent", "agent-suggester.yml"), "items:\n  - x\n");
 mock.module("os", () => ({ homedir: () => home }));
 
 // Dynamic import so the os mock is in place before CONFIG_PATH is computed.

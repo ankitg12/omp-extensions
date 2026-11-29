@@ -4,7 +4,7 @@
 // to break cognitive loops and shift perspective. No retrospection, no
 // activity summary — just a nudge that invites a 30-second pause.
 //
-// Config: ~/.omp/agent/agent-suggester.json
+// Config: ~/.omp/agent/agent-suggester.yml
 // {
 //   "intervalMs": 600000,
 //   "clockAlign": false,
@@ -71,13 +71,18 @@ const DEFAULT_WRAP =
 const DEFAULT_TURN_WRAP = "As you work on this, keep in mind:\n{item}";
 
 function loadConfig(log: (msg: string) => void): SuggesterConfig | null {
-	const configPath = process.env.AGENT_SUGGESTER_CONFIG || join(homedir(), ".omp", "agent", "agent-suggester.json");
+	const configPath = process.env.AGENT_SUGGESTER_CONFIG || join(homedir(), ".omp", "agent", "agent-suggester.yml");
 	if (!existsSync(configPath)) {
-		log("config: no agent-suggester.json found — extension idle");
+		log(`config: ${configPath} not found — extension idle`);
 		return null;
 	}
 	try {
-		const raw = JSON.parse(readFileSync(configPath, "utf8"));
+		const parsed: unknown = Bun.YAML.parse(readFileSync(configPath, "utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			log(`config: ${configPath} root must be a YAML mapping — extension idle`);
+			return null;
+		}
+		const raw = parsed as Record<string, any>;
 
 		if (!Array.isArray(raw.items) || raw.items.length === 0) {
 			log("config: 'items' must be a non-empty array — extension idle");
@@ -93,7 +98,7 @@ function loadConfig(log: (msg: string) => void): SuggesterConfig | null {
 			: 600_000;
 		const trigger: "timer" | "turn" = raw.trigger === "turn" ? "turn" : "timer";
 		const everyNTurns =
-			typeof raw.everyNTurns === "number" && Number.isInteger(raw.everyNTurns) && raw.everyNTurns > 0
+			typeof raw.everyNTurns === "number" && Number.isInteger(raw.everyNTurns) && raw.everyNTurns >= 0
 				? raw.everyNTurns
 				: 1;
 		const display = raw.display !== false;
@@ -235,6 +240,7 @@ export default function agentSuggester(pi: ExtensionAPI) {
 	let savedDraft = "";      // editor text stashed across the nudge turn
 	let cachedUI: any = null;    // UI ref so fire() can capture draft before sendUserMessage clears it
 	let active = false;          // set by session_start when ctx.agent.kind is in config.agents
+	let inAgentRun = false;      // true between agent_start and agent_end; filters mid-run steering batches
 
 	function isInternalAutomatedPrompt(prompt: unknown): boolean {
 		if (typeof prompt !== "string") return false;
@@ -331,6 +337,18 @@ export default function agentSuggester(pi: ExtensionAPI) {
 			return;
 		}
 		if (config.trigger !== "turn" || !active || paused) return;
+		if (config.everyNTurns === 0) {
+			dbg("turn: disabled (everyNTurns=0)");
+			return;
+		}
+		if (inAgentRun) {
+			dbg("turn: skipped (mid-run steering/follow-up batch)");
+			return;
+		}
+		if (event && typeof event === "object" && "reason" in event && event.reason === "revive") {
+			dbg("turn: skipped (revive)");
+			return;
+		}
 		const prompt = event && typeof event === "object" && "prompt" in event ? event.prompt : undefined;
 		if (isInternalAutomatedPrompt(prompt)) {
 			dbg("turn: skipped (internal retro/NBW prompt)");
@@ -365,9 +383,14 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		}
 	});
 
+	pi.on("agent_start", () => {
+		inAgentRun = true;
+	});
+
 	// Restore the draft after the nudge turn, but never over text the user
 	// typed or dictated in the meantime.
 	pi.on("agent_end", (_event, ctx) => {
+		inAgentRun = false;
 		if (!savedDraft || !ctx.hasUI) return;
 		const current = ctx.ui.getEditorText();
 		if (current.trim()) {
@@ -403,15 +426,27 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		toolCallCount = 0;
 		rotationIndex = 0;
 		turnCount = 0;
+		inAgentRun = false;
 		if (config.trigger === "turn") {
-			log(`session_start — armed turn-start guidance (everyNTurns=${config.everyNTurns}, picker=${config.picker})`);
+			if (config.everyNTurns === 0) {
+				log("session_start — turn-start guidance disabled (everyNTurns=0)");
+			} else {
+				log(`session_start — armed turn-start guidance (everyNTurns=${config.everyNTurns}, picker=${config.picker})`);
+			}
 		} else {
 			log("session_start — armed timer");
 			scheduleNext();
 		}
 	});
 
+	for (const resetEvent of ["session_switch", "session_branch", "session_tree", "session_clear"] as const) {
+		pi.on(resetEvent, () => {
+			inAgentRun = false;
+		});
+	}
+
 	pi.on("session_shutdown", () => {
+		inAgentRun = false;
 		dbg("session_shutdown — clearing timer");
 		clearInterval(sleepWatcher);
 		if (timer) clearTimeout(timer);

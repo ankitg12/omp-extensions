@@ -5,15 +5,19 @@ import { join } from "node:path";
 import agentSuggester from "../agent-suggester.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "agent-suggester-turn-"));
-const cfgPath = join(dir, "agent-suggester.json");
+const cfgPath = join(dir, "agent-suggester.yml");
 writeFileSync(
 	cfgPath,
-	JSON.stringify({
-		trigger: "turn",
-		everyNTurns: 2,
-		picker: "all",
-		items: ["Check ~/Notes/tools-manifest.md before scripting.", "RTFM before reading upstream source."],
-	}),
+	[
+		"# yaml-language-server: $schema=./schemas/agent-suggester.schema.json",
+		"trigger: turn",
+		"everyNTurns: 2",
+		"picker: all",
+		"items:",
+		"  - Check ~/Notes/tools-manifest.md before scripting.",
+		"  - RTFM before reading upstream source.",
+		"",
+	].join("\n"),
 );
 
 afterAll(() => {
@@ -117,6 +121,76 @@ test("turn mode stays silent for subagents", async () => {
 		await handlers.session_start?.[0]?.({}, subCtx);
 		const res = await handlers.before_agent_start?.[0]?.({ prompt: "subtask" }, subCtx);
 		expect(res).toBeUndefined();
+		await handlers.session_shutdown?.[0]?.({}, {});
+	} finally {
+		restore();
+	}
+});
+
+test("turn mode skips mid-run steering batches without advancing turnCount", async () => {
+	const { handlers, restore } = load();
+	try {
+		const mainCtx = { agent: { kind: "main", depth: 0 }, hasUI: false };
+		await handlers.session_start?.[0]?.({}, mainCtx);
+
+		// Turn 1: injects (everyNTurns=2)
+		const r1 = (await handlers.before_agent_start?.[0]?.({ prompt: "turn 1" }, mainCtx)) as
+			| { message?: { content: string } }
+			| undefined;
+		expect(r1?.message?.content).toContain("As you work on this, keep in mind:");
+
+		// Agent loop starts; mid-run steering fires before_agent_start without another agent_start
+		await handlers.agent_start?.[0]?.({}, mainCtx);
+		const steer1 = await handlers.before_agent_start?.[0]?.({ prompt: "steer while busy" }, mainCtx);
+		expect(steer1).toBeUndefined();
+		const steer2 = await handlers.before_agent_start?.[0]?.({ prompt: "second steer while busy" }, mainCtx);
+		expect(steer2).toBeUndefined();
+		await handlers.agent_end?.[0]?.({}, mainCtx);
+
+		// Turn 2 after agent_end: skipped because everyNTurns=2 (steering did not advance turnCount)
+		const r2 = await handlers.before_agent_start?.[0]?.({ prompt: "turn 2" }, mainCtx);
+		expect(r2).toBeUndefined();
+
+		// Turn 3: injects
+		const r3 = (await handlers.before_agent_start?.[0]?.({ prompt: "turn 3" }, mainCtx)) as
+			| { message?: { content: string } }
+			| undefined;
+		expect(r3?.message?.content).toContain("As you work on this, keep in mind:");
+
+		// Transcript replacement without agent_end (e.g. /clear) resets inAgentRun
+		await handlers.agent_start?.[0]?.({}, mainCtx);
+		await handlers.session_clear?.[0]?.({}, mainCtx);
+		const r4 = await handlers.before_agent_start?.[0]?.({ prompt: "turn 4 after clear" }, mainCtx);
+		expect(r4).toBeUndefined(); // turn 4 skipped by everyNTurns=2, proves turnCount incremented
+		const r5 = (await handlers.before_agent_start?.[0]?.({ prompt: "turn 5 after clear" }, mainCtx)) as
+			| { message?: { content: string } }
+			| undefined;
+		expect(r5?.message?.content).toContain("As you work on this, keep in mind:");
+
+		await handlers.session_shutdown?.[0]?.({}, {});
+	} finally {
+		restore();
+	}
+});
+
+test("everyNTurns: 0 disables turn-mode injection", async () => {
+	writeFileSync(
+		cfgPath,
+		[
+			"trigger: turn",
+			"everyNTurns: 0",
+			"picker: all",
+			"items:",
+			"  - Check ~/Notes/tools-manifest.md before scripting.",
+			"",
+		].join("\n"),
+	);
+	const { handlers, restore } = load();
+	try {
+		const mainCtx = { agent: { kind: "main", depth: 0 }, hasUI: false };
+		await handlers.session_start?.[0]?.({}, mainCtx);
+		expect(await handlers.before_agent_start?.[0]?.({ prompt: "turn 1" }, mainCtx)).toBeUndefined();
+		expect(await handlers.before_agent_start?.[0]?.({ prompt: "turn 2" }, mainCtx)).toBeUndefined();
 		await handlers.session_shutdown?.[0]?.({}, {});
 	} finally {
 		restore();

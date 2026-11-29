@@ -19,7 +19,7 @@
 // Purely additive — /afk and /back keep working exactly as before, and manual
 // engagement is never auto-disengaged by anything other than actual typing in
 // this session (auto-disengage only fires if auto-engage was what armed it).
-// Config: ~/.omp/agent/agent-afk.json (see afk-state.ts for schema/defaults).
+// Config: ~/.omp/agent/agent-afk.yml (see agent-afk.schema.json for options).
 //
 // AFK notes are saved per-session at ~/Notes/afk-notes/<session-id>.md
 // so they accumulate across AFK invocations and are never clobbered.
@@ -92,7 +92,7 @@ export default function agentAfk(pi: ExtensionAPI) {
 			// best-effort logging only
 		}
 	}
-	const config = loadConfig(log);
+	const config = loadConfig();
 	const debug = config.debug ? log : (_msg: string) => { };
 
 	let afkActive = false;
