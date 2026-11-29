@@ -1,0 +1,13 @@
+# Upstream lychee config for omp-extensions-pub (offline relative Markdown links)
+offline = true
+no_progress = true
+
+extensions = ["md"]
+exclude_path = [
+    "node_modules/",
+    "\\.git/",
+]
+
+exclude = [
+    "^(omp|skill|memory|rule|local|mailto|tel):",
+]
