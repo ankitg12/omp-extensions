@@ -30,7 +30,7 @@ type Renderer = (msg: { content: unknown }, opts: unknown, theme: { fg: (c: stri
 	render: (width: number) => string[];
 };
 
-function load(): {
+function load(branch: unknown[] = []): {
 	handlers: Record<string, Handler[]>;
 	renderers: Record<string, Renderer>;
 	scheduled: () => number;
@@ -50,6 +50,9 @@ function load(): {
 		},
 		registerCommand: () => undefined,
 		sendUserMessage: () => undefined,
+		appendEntry: (customType: string, data: unknown) => {
+			branch.push({ type: "custom", customType, data });
+		},
 	};
 	try {
 		agentSuggester(pi as never);
@@ -157,16 +160,77 @@ test("turn mode skips mid-run steering batches without advancing turnCount", asy
 			| undefined;
 		expect(r3?.message?.content).toContain("As you work on this, keep in mind:");
 
-		// Transcript replacement without agent_end (e.g. /clear) resets inAgentRun
+		// Transcript replacement without agent_end (e.g. /clear) resets inAgentRun and turnCount
 		await handlers.agent_start?.[0]?.({}, mainCtx);
 		await handlers.session_clear?.[0]?.({}, mainCtx);
-		const r4 = await handlers.before_agent_start?.[0]?.({ prompt: "turn 4 after clear" }, mainCtx);
-		expect(r4).toBeUndefined(); // turn 4 skipped by everyNTurns=2, proves turnCount incremented
-		const r5 = (await handlers.before_agent_start?.[0]?.({ prompt: "turn 5 after clear" }, mainCtx)) as
+		const afterClear1 = (await handlers.before_agent_start?.[0]?.({ prompt: "turn 1 after clear" }, mainCtx)) as
 			| { message?: { content: string } }
 			| undefined;
-		expect(r5?.message?.content).toContain("As you work on this, keep in mind:");
+		expect(afterClear1?.message?.content).toContain("As you work on this, keep in mind:");
+		const afterClear2 = await handlers.before_agent_start?.[0]?.({ prompt: "turn 2 after clear" }, mainCtx);
+		expect(afterClear2).toBeUndefined();
 
+		await handlers.session_shutdown?.[0]?.({}, {});
+	} finally {
+		restore();
+	}
+});
+
+test("session reload/resume preserves turnCount across session_start", async () => {
+	const branch: unknown[] = [];
+	const ctx = {
+		agent: { kind: "main", depth: 0 },
+		hasUI: false,
+		sessionManager: { getBranch: () => branch },
+	};
+
+	// First session instance: turn 1 injects (everyNTurns=2) and persists turnCount=1
+	const first = load(branch);
+	try {
+		await first.handlers.session_start?.[0]?.({}, ctx);
+		const r1 = (await first.handlers.before_agent_start?.[0]?.({ prompt: "turn 1" }, ctx)) as
+			| { message?: { content: string } }
+			| undefined;
+		expect(r1?.message?.content).toContain("As you work on this, keep in mind:");
+		await first.handlers.session_shutdown?.[0]?.({}, {});
+	} finally {
+		first.restore();
+	}
+
+	// Reloaded/resumed instance: restores turnCount=1 -> next prompt is turn 2 (skipped), then turn 3 (injects)
+	const resumed = load(branch);
+	try {
+		await resumed.handlers.session_start?.[0]?.({}, ctx);
+		expect(await resumed.handlers.before_agent_start?.[0]?.({ prompt: "turn 2 after reload" }, ctx)).toBeUndefined();
+		const r3 = (await resumed.handlers.before_agent_start?.[0]?.({ prompt: "turn 3 after reload" }, ctx)) as
+			| { message?: { content: string } }
+			| undefined;
+		expect(r3?.message?.content).toContain("As you work on this, keep in mind:");
+		await resumed.handlers.session_shutdown?.[0]?.({}, {});
+	} finally {
+		resumed.restore();
+	}
+});
+
+test("resuming pre-existing session without custom state falls back to counting user messages", async () => {
+	const branch: unknown[] = [
+		{ type: "message", message: { role: "user", content: "first real turn" } },
+		{ type: "message", message: { role: "user", content: "<!-- session:abc --> Turn Retro" } },
+	];
+	const ctx = {
+		agent: { kind: "main", depth: 0 },
+		hasUI: false,
+		sessionManager: { getBranch: () => branch },
+	};
+	const { handlers, restore } = load(branch);
+	try {
+		await handlers.session_start?.[0]?.({}, ctx);
+		// Fallback counted 1 real user turn (skipped retro) -> next prompt is turn 2 (skipped by everyNTurns=2)
+		expect(await handlers.before_agent_start?.[0]?.({ prompt: "turn 2" }, ctx)).toBeUndefined();
+		const r3 = (await handlers.before_agent_start?.[0]?.({ prompt: "turn 3" }, ctx)) as
+			| { message?: { content: string } }
+			| undefined;
+		expect(r3?.message?.content).toContain("As you work on this, keep in mind:");
 		await handlers.session_shutdown?.[0]?.({}, {});
 	} finally {
 		restore();

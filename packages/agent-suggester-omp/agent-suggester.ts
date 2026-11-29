@@ -173,6 +173,44 @@ function fmtTime(ms: number): string {
 // Extension
 // ---------------------------------------------------------------------------
 
+const STATE_ENTRY_TYPE = "com.ankitg12.agent-suggester.state";
+
+function isInternalAutomatedPrompt(prompt: unknown): boolean {
+	if (typeof prompt !== "string") return false;
+	const trimmed = prompt.trimStart();
+	return trimmed.startsWith("<!-- session:") || trimmed.startsWith("NBW #");
+}
+
+function extractUserText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((b): b is { type: string; text: string } => !!b && typeof b === "object" && b.type === "text" && typeof b.text === "string")
+		.map(b => b.text)
+		.join("\n");
+}
+
+function restoreTurnState(ctx: unknown): { turnCount: number; rotationIndex: number } {
+	const sm = ctx && typeof ctx === "object" && "sessionManager" in ctx ? (ctx as any).sessionManager : undefined;
+	const branch: unknown[] = typeof sm?.getBranch === "function" ? sm.getBranch() : [];
+	let latest: { turnCount: number; rotationIndex: number } | null = null;
+	let fallbackUserTurns = 0;
+	for (const entry of branch) {
+		if (!entry || typeof entry !== "object") continue;
+		const e = entry as any;
+		if (e.type === "custom" && e.customType === STATE_ENTRY_TYPE && e.data && typeof e.data === "object") {
+			const tc = Number(e.data.turnCount);
+			const ri = Number(e.data.rotationIndex);
+			if (Number.isInteger(tc) && tc >= 0 && Number.isInteger(ri) && ri >= 0) {
+				latest = { turnCount: tc, rotationIndex: ri };
+			}
+		} else if (e.type === "message" && e.message?.role === "user") {
+			if (!isInternalAutomatedPrompt(extractUserText(e.message.content))) fallbackUserTurns++;
+		}
+	}
+	return latest ?? { turnCount: fallbackUserTurns, rotationIndex: 0 };
+}
+
 export default function agentSuggester(pi: ExtensionAPI) {
 	pi.setLabel("Agent Suggester");
 
@@ -241,12 +279,6 @@ export default function agentSuggester(pi: ExtensionAPI) {
 	let cachedUI: any = null;    // UI ref so fire() can capture draft before sendUserMessage clears it
 	let active = false;          // set by session_start when ctx.agent.kind is in config.agents
 	let inAgentRun = false;      // true between agent_start and agent_end; filters mid-run steering batches
-
-	function isInternalAutomatedPrompt(prompt: unknown): boolean {
-		if (typeof prompt !== "string") return false;
-		const trimmed = prompt.trimStart();
-		return trimmed.startsWith("<!-- session:") || trimmed.startsWith("NBW #");
-	}
 
 	function selectMessage(): { message: string; label: string } {
 		if (config!.picker === "all") {
@@ -356,11 +388,13 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		}
 		turnCount++;
 		if ((turnCount - 1) % config.everyNTurns !== 0) {
+			pi.appendEntry?.(STATE_ENTRY_TYPE, { turnCount, rotationIndex });
 			dbg(`turn: skipped (turn ${turnCount}, everyNTurns=${config.everyNTurns})`);
 			return;
 		}
 		try {
 			const { message, label } = selectMessage();
+			pi.appendEntry?.(STATE_ENTRY_TYPE, { turnCount, rotationIndex });
 			log(`turn ${turnCount}: injected before_agent_start | item: ${label}`);
 			return {
 				message: {
@@ -424,14 +458,15 @@ export default function agentSuggester(pi: ExtensionAPI) {
 			return;
 		}
 		toolCallCount = 0;
-		rotationIndex = 0;
-		turnCount = 0;
+		const restored = restoreTurnState(ctx);
+		rotationIndex = restored.rotationIndex;
+		turnCount = restored.turnCount;
 		inAgentRun = false;
 		if (config.trigger === "turn") {
 			if (config.everyNTurns === 0) {
 				log("session_start — turn-start guidance disabled (everyNTurns=0)");
 			} else {
-				log(`session_start — armed turn-start guidance (everyNTurns=${config.everyNTurns}, picker=${config.picker})`);
+				log(`session_start — armed turn-start guidance (everyNTurns=${config.everyNTurns}, picker=${config.picker}, turnCount=${turnCount})`);
 			}
 		} else {
 			log("session_start — armed timer");
@@ -439,11 +474,20 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		}
 	});
 
-	for (const resetEvent of ["session_switch", "session_branch", "session_tree", "session_clear"] as const) {
-		pi.on(resetEvent, () => {
+	for (const navEvent of ["session_switch", "session_branch", "session_tree"] as const) {
+		pi.on(navEvent, (_event, ctx) => {
 			inAgentRun = false;
+			const restored = restoreTurnState(ctx);
+			turnCount = restored.turnCount;
+			rotationIndex = restored.rotationIndex;
 		});
 	}
+
+	pi.on("session_clear", () => {
+		inAgentRun = false;
+		turnCount = 0;
+		rotationIndex = 0;
+	});
 
 	pi.on("session_shutdown", () => {
 		inAgentRun = false;

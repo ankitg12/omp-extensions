@@ -4,7 +4,7 @@ Guidance and coaching nudge extension for [Oh My Pi (OMP)](https://github.com/ca
 
 ## Trigger modes
 
-- **`trigger: "turn"`** (recommended, zero steering cost): injects a custom message via `before_agent_start` right before the LLM processes a new user turn. Skips mid-run steering/follow-up batches (fired between `agent_start` and `agent_end`), subagent revives, and automated retro (`<!-- session:`) / `NBW #` prompts. Does not mutate `systemPrompt` (prompt-cache safe), adds zero extra LLM turns, and renders distinctly in the UI (`│ [agent-suggester → agent]` dimmed block) so you always see verbatim what was sent to the agent.
+- **`trigger: "turn"`** (recommended, zero steering cost): injects a custom message via `before_agent_start` right before the LLM processes a new user turn. Skips mid-run steering/follow-up batches (fired between `agent_start` and `agent_end`), subagent revives, and automated retro (`<!-- session:`) / `NBW #` prompts. Persists `turnCount` and `rotationIndex` via `pi.appendEntry` and restores them from `ctx.sessionManager.getBranch()` on session reload, resume, switch, branch, or tree navigation (falling back to counting non-automated user turns on older sessions). Does not mutate `systemPrompt` (prompt-cache safe), adds zero extra LLM turns, and renders distinctly in the UI (`│ [agent-suggester → agent]` dimmed block) so you always see verbatim what was sent to the agent.
 - **`trigger: "timer"`** (legacy default): fires on a periodic timer (`intervalMs`, optional `clockAlign`) using `deliverAs: "steer"`.
 
 ## Configuration (`~/.omp/agent/agent-suggester.yml`)
