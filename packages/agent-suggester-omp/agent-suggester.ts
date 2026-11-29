@@ -33,6 +33,16 @@ import { homedir } from "os";
 // ---------------------------------------------------------------------------
 
 interface SuggesterConfig {
+	/**
+	 * "timer" (default) — periodic wall-clock / session-relative steer (legacy behavior).
+	 * "turn" — zero-extra-turn-cost reminder injected via before_agent_start message
+	 *          right before the LLM processes the user's turn (cache-safe, no systemPrompt mutation).
+	 */
+	trigger: "timer" | "turn";
+	/** For trigger="turn": inject on turn 1, then every Nth turn. Default: 1. */
+	everyNTurns: number;
+	/** For trigger="turn": show injected reminder in UI? Default: true (rendered distinctly as guidance sent to agent). */
+	display: boolean;
 	/** ms between nudges. Default: 600000 (10min). */
 	intervalMs: number;
 	/**
@@ -41,8 +51,8 @@ interface SuggesterConfig {
 	 * true: wall-clock alignment like agent-retro — fires at :00, :10, :20, etc.
 	 */
 	clockAlign: boolean;
-	/** "random" (default) | "rotate" — sequential round-robin, resets per session */
-	picker: "random" | "rotate";
+	/** "random" (default) | "rotate" (round-robin) | "all" (all items as bullets) */
+	picker: "random" | "rotate" | "all";
 	/** Skip fire when no tool calls in segment. Default: true. */
 	skipIfIdle: boolean;
 	/** Template; {item} is replaced with the selected nudge. */
@@ -58,15 +68,16 @@ const DEFAULT_WRAP =
 	"🔄 **Suggestion** — a 30-second pause invited\n\n{item}\n\n" +
 	"*Before your next tool call, write one line: `SHIFT: <what changes>` or `KEEP: <why not>`.*";
 
-const CONFIG_PATH = join(homedir(), ".omp", "agent", "agent-suggester.json");
+const DEFAULT_TURN_WRAP = "As you work on this, keep in mind:\n{item}";
 
 function loadConfig(log: (msg: string) => void): SuggesterConfig | null {
-	if (!existsSync(CONFIG_PATH)) {
+	const configPath = process.env.AGENT_SUGGESTER_CONFIG || join(homedir(), ".omp", "agent", "agent-suggester.json");
+	if (!existsSync(configPath)) {
 		log("config: no agent-suggester.json found — extension idle");
 		return null;
 	}
 	try {
-		const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+		const raw = JSON.parse(readFileSync(configPath, "utf8"));
 
 		if (!Array.isArray(raw.items) || raw.items.length === 0) {
 			log("config: 'items' must be a non-empty array — extension idle");
@@ -80,16 +91,37 @@ function loadConfig(log: (msg: string) => void): SuggesterConfig | null {
 		const intervalMs = typeof raw.intervalMs === "number" && raw.intervalMs > 0
 			? raw.intervalMs
 			: 600_000;
+		const trigger: "timer" | "turn" = raw.trigger === "turn" ? "turn" : "timer";
+		const everyNTurns =
+			typeof raw.everyNTurns === "number" && Number.isInteger(raw.everyNTurns) && raw.everyNTurns > 0
+				? raw.everyNTurns
+				: 1;
+		const display = raw.display !== false;
 		const clockAlign = raw.clockAlign === true;
-		const picker: "random" | "rotate" = raw.picker === "rotate" ? "rotate" : "random";
+		const picker: "random" | "rotate" | "all" =
+			raw.picker === "rotate" ? "rotate" : raw.picker === "all" ? "all" : "random";
 		const skipIfIdle = raw.skipIfIdle !== false; // default true
 		const wrapWith = typeof raw.wrapWith === "string" && raw.wrapWith
 			? raw.wrapWith
-			: DEFAULT_WRAP;
+			: trigger === "turn"
+				? DEFAULT_TURN_WRAP
+				: DEFAULT_WRAP;
 		const debug = raw.debug === true;
 
 		const agents = Array.isArray(raw.agents) ? raw.agents.map(String) : ["main"];
-		return { intervalMs, clockAlign, picker, skipIfIdle, wrapWith, items: raw.items as string[], debug, agents };
+		return {
+			trigger,
+			everyNTurns,
+			display,
+			intervalMs,
+			clockAlign,
+			picker,
+			skipIfIdle,
+			wrapWith,
+			items: raw.items as string[],
+			debug,
+			agents,
+		};
 	} catch (e: any) {
 		log(`config: parse error — ${e.message}`);
 		return null;
@@ -139,6 +171,38 @@ function fmtTime(ms: number): string {
 export default function agentSuggester(pi: ExtensionAPI) {
 	pi.setLabel("Agent Suggester");
 
+	function wrapLine(text: string, maxWidth: number): string[] {
+		if (maxWidth <= 4 || text.length <= maxWidth) return [text.slice(0, Math.max(1, maxWidth))];
+		const out: string[] = [];
+		let rest = text;
+		while (rest.length > maxWidth) {
+			let cut = rest.lastIndexOf(" ", maxWidth);
+			if (cut <= 0) cut = maxWidth;
+			out.push(rest.slice(0, cut));
+			rest = rest.slice(cut).trimStart();
+		}
+		if (rest.length > 0) out.push(rest);
+		return out;
+	}
+
+	pi.registerMessageRenderer?.("agent-suggester", (message, _options, theme) => {
+		const rawText = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+		const sourceLines = rawText.split("\n");
+		return {
+			render: (width: number) => {
+				const innerWidth = Math.max(10, width - 2);
+				const header = theme.fg("muted", "│ [agent-suggester → agent]".slice(0, width));
+				const rows: string[] = [header];
+				for (const line of sourceLines) {
+					for (const chunk of wrapLine(line, innerWidth)) {
+						rows.push(theme.fg("dim", `│ ${chunk}`));
+					}
+				}
+				return rows;
+			},
+			isTranscriptBlockCompact: () => true,
+		};
+	});
 	const LOG_FILE = join(homedir(), ".omp", "agent", "agent-suggester.log");
 	function log(msg: string): void {
 		const ts = new Date().toISOString();
@@ -154,25 +218,61 @@ export default function agentSuggester(pi: ExtensionAPI) {
 	}
 
 	dbg(
-		`loaded: ${config.items.length} items, intervalMs=${config.intervalMs}, ` +
-		`clockAlign=${config.clockAlign}, picker=${config.picker}, skipIfIdle=${config.skipIfIdle}`
+		`loaded: ${config.items.length} items, trigger=${config.trigger}, ` +
+		(config.trigger === "turn"
+			? `everyNTurns=${config.everyNTurns}, display=${config.display}, `
+			: `intervalMs=${config.intervalMs}, clockAlign=${config.clockAlign}, skipIfIdle=${config.skipIfIdle}, `) +
+		`picker=${config.picker}`
 	);
 
 	// ── State ─────────────────────────────────────────────────────────────────
 	let paused = false;
 	let toolCallCount = 0;       // tool calls since last fire (for skipIfIdle gate)
 	let rotationIndex = 0;       // for "rotate" picker; resets each session
+	let turnCount = 0;           // user turns seen in this session (for trigger="turn")
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let nudgeJustFired = false;   // set in fire(); consumed in before_agent_start
 	let savedDraft = "";      // editor text stashed across the nudge turn
 	let cachedUI: any = null;    // UI ref so fire() can capture draft before sendUserMessage clears it
 	let active = false;          // set by session_start when ctx.agent.kind is in config.agents
 
+	function isInternalAutomatedPrompt(prompt: unknown): boolean {
+		if (typeof prompt !== "string") return false;
+		const trimmed = prompt.trimStart();
+		return trimmed.startsWith("<!-- session:") || trimmed.startsWith("NBW #");
+	}
+
+	function selectMessage(): { message: string; label: string } {
+		if (config!.picker === "all") {
+			const resolved = config!.items.map((raw) => `- ${resolveItem(raw)}`).join("\n");
+			return {
+				message: config!.wrapWith.replace("{item}", resolved),
+				label: `all (${config!.items.length} items)`,
+			};
+		}
+		let raw: string;
+		if (config!.picker === "rotate") {
+			const idx = rotationIndex % config!.items.length;
+			raw = config!.items[idx];
+			dbg(`pick: rotate → [${idx}] ${raw.slice(0, 80)}`);
+			rotationIndex++;
+		} else {
+			const idx = Math.floor(Math.random() * config!.items.length);
+			raw = config!.items[idx];
+			dbg(`pick: random → [${idx}] ${raw.slice(0, 80)}`);
+		}
+		const item = resolveItem(raw);
+		return {
+			message: config!.wrapWith.replace("{item}", item),
+			label: raw.slice(0, 80),
+		};
+	}
+
 	// ── Scheduling ─────────────────────────────────────────────────────────────
 
 	function scheduleNext(): void {
 		if (timer) clearTimeout(timer);
-		if (!active) return;
+		if (!active || config!.trigger !== "timer") return;
 		let delay: number;
 		if (config.clockAlign) {
 			const boundary = nextBoundary(config.intervalMs);
@@ -201,25 +301,12 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		toolCallCount = 0; // reset counter for next segment
 
 		try {
-			let raw: string;
-			if (config.picker === "rotate") {
-				const idx = rotationIndex % config.items.length;
-				raw = config.items[idx];
-				dbg(`fire: rotate → [${idx}] ${raw.slice(0, 80)}`);
-				rotationIndex++;
-			} else {
-				const idx = Math.floor(Math.random() * config.items.length);
-				raw = config.items[idx];
-				dbg(`fire: random → [${idx}] ${raw.slice(0, 80)}`);
-			}
-
-			const item = resolveItem(raw);
-			const message = config.wrapWith.replace("{item}", item);
+			const { message, label } = selectMessage();
 
 			nudgeJustFired = true;
 			if (cachedUI) { savedDraft = cachedUI.getEditorText(); dbg(`editor draft pre-saved (${savedDraft.length} chars)`); }
 			pi.sendUserMessage(message, { deliverAs: "steer" });
-			log(`fired: ${callsInSegment} tool calls in segment | item[0:80]: ${raw.slice(0, 80)}`);
+			log(`fired: ${callsInSegment} tool calls in segment | item: ${label}`);
 		} catch (e: any) {
 			nudgeJustFired = false;
 			log(`fire error: ${e.message}`);
@@ -235,12 +322,39 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		toolCallCount++;
 	});
 
-	// Cache UI ref so fire() can read the draft before sendUserMessage clears the editor.
-	pi.on("before_agent_start", (_event, ctx) => {
+	// Cache UI ref for timer mode, and inject zero-extra-turn guidance in turn mode.
+	pi.on("before_agent_start", (event, ctx) => {
 		if (ctx.hasUI) cachedUI = ctx.ui;
-		if (!nudgeJustFired) return;
-		nudgeJustFired = false;
-		// Draft already captured in fire() before sendUserMessage.
+		if (nudgeJustFired) {
+			nudgeJustFired = false;
+			// Draft already captured in fire() before sendUserMessage.
+			return;
+		}
+		if (config.trigger !== "turn" || !active || paused) return;
+		const prompt = event && typeof event === "object" && "prompt" in event ? event.prompt : undefined;
+		if (isInternalAutomatedPrompt(prompt)) {
+			dbg("turn: skipped (internal retro/NBW prompt)");
+			return;
+		}
+		turnCount++;
+		if ((turnCount - 1) % config.everyNTurns !== 0) {
+			dbg(`turn: skipped (turn ${turnCount}, everyNTurns=${config.everyNTurns})`);
+			return;
+		}
+		try {
+			const { message, label } = selectMessage();
+			log(`turn ${turnCount}: injected before_agent_start | item: ${label}`);
+			return {
+				message: {
+					customType: "agent-suggester",
+					content: message,
+					display: config.display,
+				},
+			};
+		} catch (e: unknown) {
+			log(`turn error: ${e instanceof Error ? e.message : String(e)}`);
+			return;
+		}
 	});
 
 	// A submitted draft must not be restored later as if it were still unsent.
@@ -274,7 +388,7 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		const now = Date.now();
 		if (now - lastTick > SLEEP_POLL_MS * 2) {
 			dbg(`wakeup detected (${Math.round((now - lastTick) / 1000)}s gap) — rescheduling`);
-			scheduleNext();
+			if (config.trigger === "timer") scheduleNext();
 		}
 		lastTick = now;
 	}, SLEEP_POLL_MS);
@@ -288,8 +402,13 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		}
 		toolCallCount = 0;
 		rotationIndex = 0;
-		log("session_start — armed timer");
-		scheduleNext();
+		turnCount = 0;
+		if (config.trigger === "turn") {
+			log(`session_start — armed turn-start guidance (everyNTurns=${config.everyNTurns}, picker=${config.picker})`);
+		} else {
+			log("session_start — armed timer");
+			scheduleNext();
+		}
 	});
 
 	pi.on("session_shutdown", () => {
@@ -322,22 +441,10 @@ export default function agentSuggester(pi: ExtensionAPI) {
 	pi.registerCommand("suggester-now", {
 		description: "Fire a suggestion immediately (bypasses timer and idle check)",
 		handler: (_args, _ctx) => {
-			let raw: string;
-			if (config.picker === "rotate") {
-				const idx = rotationIndex % config.items.length;
-				raw = config.items[idx];
-				dbg(`suggester-now: rotate → [${idx}]`);
-				rotationIndex++;
-			} else {
-				const idx = Math.floor(Math.random() * config.items.length);
-				raw = config.items[idx];
-				dbg(`suggester-now: random → [${idx}]`);
-			}
-			const item = resolveItem(raw);
-			const message = config.wrapWith.replace("{item}", item);
+			const { message, label } = selectMessage();
 			// "followUp" fires right after this command turn ends — no wait for next input.
 			pi.sendUserMessage(message, { deliverAs: "steer" });
-			log(`suggester-now fired: ${raw.slice(0, 80)}`);
+			log(`suggester-now fired: ${label}`);
 		},
 	});
 }
