@@ -9,9 +9,9 @@
   "properties": {
     "trigger": {
       "type": "string",
-      "enum": ["turn", "timer"],
+      "enum": ["turn", "timer", "both"],
       "default": "timer",
-      "description": "\"turn\" injects via before_agent_start (zero extra turns, skips mid-run steering); \"timer\" sends periodic steers."
+      "description": "\"turn\" injects via before_agent_start (zero extra turns, skips mid-run steering); \"timer\" sends periodic steers; \"both\" enables both."
     },
     "everyNTurns": {
       "type": "integer",

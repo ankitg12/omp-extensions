@@ -37,8 +37,9 @@ interface SuggesterConfig {
 	 * "timer" (default) — periodic wall-clock / session-relative steer (legacy behavior).
 	 * "turn" — zero-extra-turn-cost reminder injected via before_agent_start message
 	 *          right before the LLM processes the user's turn (cache-safe, no systemPrompt mutation).
+	 * "both" — runs both turn-start injection and periodic timer steers.
 	 */
-	trigger: "timer" | "turn";
+	trigger: "timer" | "turn" | "both";
 	/** For trigger="turn": inject on turn 1, then every Nth turn. Default: 1. */
 	everyNTurns: number;
 	/** For trigger="turn": show injected reminder in UI? Default: true (rendered distinctly as guidance sent to agent). */
@@ -96,7 +97,8 @@ function loadConfig(log: (msg: string) => void): SuggesterConfig | null {
 		const intervalMs = typeof raw.intervalMs === "number" && raw.intervalMs > 0
 			? raw.intervalMs
 			: 600_000;
-		const trigger: "timer" | "turn" = raw.trigger === "turn" ? "turn" : "timer";
+		const trigger: "timer" | "turn" | "both" =
+			raw.trigger === "turn" ? "turn" : raw.trigger === "both" ? "both" : "timer";
 		const everyNTurns =
 			typeof raw.everyNTurns === "number" && Number.isInteger(raw.everyNTurns) && raw.everyNTurns >= 0
 				? raw.everyNTurns
@@ -108,7 +110,7 @@ function loadConfig(log: (msg: string) => void): SuggesterConfig | null {
 		const skipIfIdle = raw.skipIfIdle !== false; // default true
 		const wrapWith = typeof raw.wrapWith === "string" && raw.wrapWith
 			? raw.wrapWith
-			: trigger === "turn"
+			: trigger === "turn" || trigger === "both"
 				? DEFAULT_TURN_WRAP
 				: DEFAULT_WRAP;
 		const debug = raw.debug === true;
@@ -260,11 +262,15 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		return;
 	}
 
+	const useTurn = config.trigger === "turn" || config.trigger === "both";
+	const useTimer = config.trigger === "timer" || config.trigger === "both";
+
 	dbg(
 		`loaded: ${config.items.length} items, trigger=${config.trigger}, ` +
-		(config.trigger === "turn"
-			? `everyNTurns=${config.everyNTurns}, display=${config.display}, `
-			: `intervalMs=${config.intervalMs}, clockAlign=${config.clockAlign}, skipIfIdle=${config.skipIfIdle}, `) +
+		(useTurn ? `everyNTurns=${config.everyNTurns}, display=${config.display}, ` : "") +
+		(useTimer
+			? `intervalMs=${config.intervalMs}, clockAlign=${config.clockAlign}, skipIfIdle=${config.skipIfIdle}, `
+			: "") +
 		`picker=${config.picker}`
 	);
 
@@ -310,7 +316,7 @@ export default function agentSuggester(pi: ExtensionAPI) {
 
 	function scheduleNext(): void {
 		if (timer) clearTimeout(timer);
-		if (!active || config!.trigger !== "timer") return;
+		if (!active || !useTimer) return;
 		let delay: number;
 		if (config.clockAlign) {
 			const boundary = nextBoundary(config.intervalMs);
@@ -368,7 +374,7 @@ export default function agentSuggester(pi: ExtensionAPI) {
 			// Draft already captured in fire() before sendUserMessage.
 			return;
 		}
-		if (config.trigger !== "turn" || !active || paused) return;
+		if (!useTurn || !active || paused) return;
 		if (config.everyNTurns === 0) {
 			dbg("turn: disabled (everyNTurns=0)");
 			return;
@@ -445,7 +451,7 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		const now = Date.now();
 		if (now - lastTick > SLEEP_POLL_MS * 2) {
 			dbg(`wakeup detected (${Math.round((now - lastTick) / 1000)}s gap) — rescheduling`);
-			if (config.trigger === "timer") scheduleNext();
+			if (useTimer) scheduleNext();
 		}
 		lastTick = now;
 	}, SLEEP_POLL_MS);
@@ -462,13 +468,14 @@ export default function agentSuggester(pi: ExtensionAPI) {
 		rotationIndex = restored.rotationIndex;
 		turnCount = restored.turnCount;
 		inAgentRun = false;
-		if (config.trigger === "turn") {
+		if (useTurn) {
 			if (config.everyNTurns === 0) {
 				log("session_start — turn-start guidance disabled (everyNTurns=0)");
 			} else {
 				log(`session_start — armed turn-start guidance (everyNTurns=${config.everyNTurns}, picker=${config.picker}, turnCount=${turnCount})`);
 			}
-		} else {
+		}
+		if (useTimer) {
 			log("session_start — armed timer");
 			scheduleNext();
 		}

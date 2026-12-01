@@ -237,6 +237,34 @@ test("resuming pre-existing session without custom state falls back to counting 
 	}
 });
 
+test("trigger: both injects at turn start and also arms the periodic timer", async () => {
+	writeFileSync(
+		cfgPath,
+		[
+			"trigger: both",
+			"everyNTurns: 2",
+			"picker: all",
+			"items:",
+			"  - Check ~/Notes/tools-manifest.md before scripting.",
+			"",
+		].join("\n"),
+	);
+	const { handlers, scheduled, restore } = load();
+	try {
+		const mainCtx = { agent: { kind: "main", depth: 0 }, hasUI: false };
+		await handlers.session_start?.[0]?.({}, mainCtx);
+		expect(scheduled()).toBeGreaterThanOrEqual(1);
+		const r1 = (await handlers.before_agent_start?.[0]?.({ prompt: "turn 1" }, mainCtx)) as
+			| { message?: { content: string } }
+			| undefined;
+		expect(r1?.message?.content).toContain("As you work on this, keep in mind:");
+		expect(await handlers.before_agent_start?.[0]?.({ prompt: "turn 2" }, mainCtx)).toBeUndefined();
+		await handlers.session_shutdown?.[0]?.({}, {});
+	} finally {
+		restore();
+	}
+});
+
 test("everyNTurns: 0 disables turn-mode injection", async () => {
 	writeFileSync(
 		cfgPath,
