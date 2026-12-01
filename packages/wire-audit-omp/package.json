@@ -1,0 +1,27 @@
+{
+  "name": "@ankitg12/wire-audit-omp",
+  "version": "0.1.0",
+  "description": "Generic visibility layer for Oh My Pi (OMP) — surfaces hidden OMP core notices/reminders (e.g. '.' Continue), silent custom messages, tool_result additionalContext, and systemPrompt diffs in the transcript with zero LLM context cost.",
+  "license": "MIT",
+  "author": "Ankit Gaur",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "omp-extension",
+    "extension",
+    "observability",
+    "audit",
+    "visibility",
+    "ai-agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ankitg12/omp-extensions-pub",
+    "directory": "packages/wire-audit-omp"
+  },
+  "pi": {
+    "extensions": [
+      "./wire-audit.ts"
+    ]
+  }
+}
