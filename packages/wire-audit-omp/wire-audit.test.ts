@@ -219,4 +219,26 @@ describe("wireAuditExtension hook integration", () => {
 			expect(m.excludeFromContext).toBe(true);
 		}
 	});
+
+	test("does not double-emit when turn_start fires between context and before_provider_request", () => {
+		const handlers = new Map<string, (ev: unknown, ctx?: unknown) => unknown>();
+		const sent: unknown[] = [];
+		const pi = {
+			on: (name: string, fn: (ev: unknown, ctx?: unknown) => unknown) => handlers.set(name, fn),
+			registerCommand: () => {},
+			registerMessageRenderer: () => {},
+			sendMessage: (msg: unknown) => sent.push(msg),
+		};
+
+		wireAuditExtension(pi as never);
+
+		const cont = "<system-notice>\nContinue.\n</system-notice>";
+		handlers.get("context")?.({ messages: [{ role: "developer", content: cont }] });
+		handlers.get("turn_start")?.({});
+		handlers.get("before_provider_request")?.({
+			payload: { contents: [{ role: "user", parts: [{ text: cont }] }] },
+		});
+
+		expect(sent).toHaveLength(1);
+	});
 });

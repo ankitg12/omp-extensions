@@ -440,7 +440,9 @@ export default function wireAuditExtension(pi: ExtensionAPI) {
 	pi.on("session_switch", () => tracker.reset());
 	pi.on("session_tree", () => tracker.reset());
 	pi.on("session_compact", () => tracker.reset());
-	pi.on("turn_start", () => tracker.beginTurn());
+	// Do NOT clear dedup on `turn_start`: OMP fires `context` -> `turn_start` -> `before_provider_request`
+	// within the same LLM request. `lastContextAssistantIdx` advancing resets per-turn dedup automatically.
+	pi.on("turn_end", () => tracker.beginTurn());
 
 	pi.on("context", event => {
 		if (!enabled || !Array.isArray(event?.messages)) return undefined;
