@@ -63,44 +63,59 @@ is disabled when the governor is disabled. Use `/governor reload` after editing 
 content changes are picked up on the next prompt. Model switches during tool-only continuations do
 not update the instructions until the next user prompt.
 
-## Nudges: suggestions and retros
+## Retros and suggestions
 
-A suggestion is a CEL condition plus an action. It replaces fixed timers and counters: you write when a
-nudge is due in terms of session state, and the governor keeps the books.
+Retros and suggestions are configured as separate top-level blocks (`retros:` and `suggestions:`) and
+evaluated independently on each tool result (or user prompt for `at: turn`).
 
 ```yaml
+retros:
+  - name: pulse                   # emits `retro:fire` for agent-retro schedule `pulse` (defaults to `name`)
+    when: 'since_min["pulse"] >= 5.0 && calls_since["pulse"] >= 30 && mins_since_retro >= 1.0'
+
 suggestions:
-  - name: quiet-progress          # message: passive context after the tool batch
-    when: 'quiet_tool_calls >= 10'
-    message: "The user hasn't heard from you in a while: say briefly what you are doing, then continue."
-  - name: guide                   # at: turn: delivered at the start of a user prompt
+  - name: guide                   # at: turn: delivered before a user prompt
     at: turn
     when: 'turns == 0 || turns_since["guide"] >= 3'
     message: "Check existing tools before writing new ones."
-  - name: pulse                   # retro: hand the prompt to an agent-retro schedule
-    retro: pulse
-    when: 'since_min["pulse"] >= 5.0 && calls_since["pulse"] >= 30 && mins_since_suggestion >= 1.0'
+  - name: reflect                 # itemsFile: random non-repeating prompt from JSON/YAML (`{ items: [...] }`)
+    when: 'since_min["reflect"] >= 10.0 && calls_since["reflect"] >= 15 && mins_since_nudge >= 2.0'
+    display: true
+    itemsFile: ~/.omp/agent/suggestions.json
+    wrapWith: "🔄 **Suggestion**\n\n{item}"
 ```
 
-| Field | Meaning |
+| Block / field | Meaning |
 |---|---|
-| `name` | Unique. Keys the `since_min`, `calls_since` and `turns_since` maps. |
-| `when` | CEL, must be `bool`. Checked on each tool result, or at each user prompt for `at: turn`. |
-| `message` | Trusted inline text. Exactly one of `message` or `retro` is required. |
-| `retro` | Name of an `agent-retro-omp` schedule with `trigger: external`. The governor emits `retro:fire` on the shared bus and agent-retro renders and delivers the prompt (activity summary, prompt pool, `deliverAs`). |
-| `at` | `tool` (default) or `turn`. `turn` skips revived subagents and the retro and NBW prompts that extensions inject. |
+| `retros[].name` | Unique across `retros` and `suggestions`. Keys `since_min`, `calls_since`, `turns_since`. |
+| `retros[].retro` | `agent-retro-omp` schedule name (`trigger: external`) emitted on `retro:fire`. Defaults to `name`. |
+| `retros[].when` / `at` | CEL `bool` expression; `at: tool` (default) or `at: turn`. |
+| `suggestions[].message` | Fixed inline text. Set exactly one of `message`, `items`, or `itemsFile`. |
+| `suggestions[].items` | Inline list of strings; picks randomly without immediate repeat. |
+| `suggestions[].itemsFile` | Path to a JSON or YAML file containing either a list of strings or `{ items: [...] }` (extra keys such as `others` are ignored/preserved). |
+| `suggestions[].wrapWith` | Optional wrapper template; `{item}` is replaced with the rendered suggestion text. |
+| `suggestions[].display` | On `at: tool`, also show a UI notification when `true` (default `false`); on `at: turn`, show in transcript (default `true`). |
+| `suggestions[].at` | `tool` (default, passive `additionalContext`) or `turn` (skips revived subagents and automated retro/NBW prompts). |
 
-The first matching suggestion wins per evaluation, so list the longest cadence first. There is no built-in
-cooldown: a condition that stays true fires again on the next tool result. Write the cooldown into `when`
-with `since_min`, `calls_since` or `turns_since`, which count from the nudge's own last fire (or from session
-start). `mins_since_suggestion >= 1.0` keeps any two nudges apart.
+### Named markers (totems)
 
-The governor counts completed tool calls during an active run. Non-empty assistant text resets
-`quiet_tool_calls`; thinking blocks do not, because their visibility depends on the client. A suggestion also
-resets it. Delivery never interrupts the tool batch or touches the user's editor. The normal `enabled` and
-`agents` settings apply. An individual long-running tool cannot be interrupted by this feature. Use
-`/governor reload` after editing the configuration. `agent-suggester-omp` can still deliver a fixed guidance
-list on its own schedule; use it when you do not need a condition.
+`since_min[key]`, `calls_since[key]`, and `turns_since[key]` work for any named checkpoint, not only nudges:
+- Every fired retro, suggestion, and rule marks its own `name`.
+- Built-in marks: `"retro"`, `"suggestion"`, `"nudge"`, `"prune"`, `"compaction"`, `"model-switch"`.
+- External extensions can drop custom totems on the shared bus: `pi.events.emit("governor:mark", { name: "build-passed" })`. Any string key referenced in a configured `when` expression is pre-seeded at session start.
+- Convenience spacing scalars: `mins_since_retro`, `turns_since_retro`, `mins_since_suggestion`, `turns_since_suggestion`, and `mins_since_nudge`.
+
+Within each block (`retros:` and `suggestions:`), the first matching entry wins per evaluation, so list the
+longest cadence first. Non-empty assistant text and suggestion fires reset `quiet_tool_calls`. Use
+`/governor reload` after editing `~/.omp/governor.yml` or `itemsFile`.
+
+### Module layout
+
+- `config.ts` — YAML/JSON config parsing, validation (`rules`, `retros`, `suggestions`, `itemsFile`), CEL type-checking
+- `policy.ts` — CEL variables, `decide()`, session metric readers, persisted state restore
+- `nudges.ts` — `NudgeTracker` (arbitrary markers/totems, cadence matching, non-repeating random pool)
+- `instructions.ts` — per-model system prompt injection and compact transcript renderers
+- `governor.ts` — OMP extension hook wiring and `/governor` command
 
 ## Config
 

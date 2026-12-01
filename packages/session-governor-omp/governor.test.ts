@@ -82,9 +82,9 @@ describe("run suggestions", () => {
 			writeFileSync(path, 'rules: []\nsuggestions:\n  - name: quiet\n    when: quiet_tool_calls >= 10\n    message: update please\n');
 			expect(loadConfig(path)?.suggestions).toEqual([{ name: "quiet", when: "quiet_tool_calls >= 10", message: "update please" }]);
 			writeFileSync(path, 'rules: []\nsuggestions:\n  - name: quiet\n    when: "true"\n    message: ""\n');
-			expect(() => loadConfig(path)).toThrow(/each suggestion needs/);
+			expect(() => loadConfig(path)).toThrow(/must be a non-empty string/);
 			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: quiet, when: "true", message: one }\n  - { name: quiet, when: "true", message: two }\n');
-			expect(() => loadConfig(path)).toThrow(/duplicate suggestion/);
+			expect(() => loadConfig(path)).toThrow(/duplicate nudge name/);
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	});
 
@@ -265,10 +265,17 @@ describe("nudge policy: turn-start and retro suggestions", () => {
 		process.env.OMP_GOVERNOR_CONFIG = config;
 		process.env.OMP_GOVERNOR_LOG = join(dir, "log.jsonl");
 		const handlers: Record<string, Function> = {};
+		const busListeners: Record<string, Function[]> = {};
 		const emitted: Array<{ channel: string; data: unknown }> = [];
 		const pi = {
 			on: (name: string, fn: Function) => { handlers[name] = fn; },
-			events: { on: () => {}, emit: (channel: string, data: unknown) => { emitted.push({ channel, data }); } },
+			events: {
+				on: (channel: string, fn: Function) => { (busListeners[channel] ??= []).push(fn); },
+				emit: (channel: string, data: unknown) => {
+					emitted.push({ channel, data });
+					for (const fn of busListeners[channel] ?? []) fn(data);
+				},
+			},
 			registerCommand: () => {},
 			appendEntry: () => {},
 		};
@@ -281,25 +288,43 @@ describe("nudge policy: turn-start and retro suggestions", () => {
 			if (oldLog === undefined) delete process.env.OMP_GOVERNOR_LOG; else process.env.OMP_GOVERNOR_LOG = oldLog;
 			rmSync(dir, { recursive: true, force: true });
 		};
-		return { handlers, ctx, emitted, cleanup };
+		return { handlers, ctx, emitted, emitBus: pi.events.emit, cleanup };
 	}
 	const user = (text: string) => ({ type: "message", message: { role: "user", content: text, timestamp: 1 } });
 
-	test("validates at and retro fields", () => {
+	test("validates separate suggestions (message/items) and retros blocks", () => {
 		const dir = mkdtempSync(join(tmpdir(), "gov-nudge-config-"));
 		try {
 			const path = join(dir, "governor.yml");
-			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true", at: turn, message: hi }\n  - { name: b, when: "true", retro: pulse }\n');
-			expect(loadConfig(path)?.suggestions).toEqual([
+			writeFileSync(
+				path,
+				'rules: []\nretros:\n  - { name: pulse, when: "true" }\n  - { name: mini-stuck, retro: mini, when: "true" }\nsuggestions:\n  - { name: a, when: "true", at: turn, message: hi }\n  - { name: pool, when: "true", items: [one, two], wrapWith: ">> {item}" }\n',
+			);
+			const loaded = loadConfig(path);
+			expect(loaded?.retros).toEqual([
+				{ name: "pulse", when: "true", retro: "pulse" },
+				{ name: "mini-stuck", when: "true", retro: "mini" },
+			]);
+			expect(loaded?.suggestions).toEqual([
 				{ name: "a", when: "true", at: "turn", message: "hi" },
-				{ name: "b", when: "true", retro: "pulse" },
+				{ name: "pool", when: "true", items: ["one", "two"], wrapWith: ">> {item}" },
 			]);
 			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true", at: run, message: hi }\n');
 			expect(() => loadConfig(path)).toThrow(/at must be/);
-			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true", message: hi, retro: pulse }\n');
-			expect(() => loadConfig(path)).toThrow(/message or retro, not both/);
+			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true", retro: pulse }\n');
+			expect(() => loadConfig(path)).toThrow(/top-level 'retros:'/);
+			const poolFile = join(dir, "suggestions.json");
+			writeFileSync(poolFile, JSON.stringify({ items: ["alpha", "beta"], others: ["parked"] }));
+			writeFileSync(path, `rules: []\nsuggestions:\n  - { name: reflect, when: "true", itemsFile: "${poolFile}" }\n`);
+			expect(loadConfig(path)?.suggestions).toEqual([
+				{ name: "reflect", when: "true", itemsFile: poolFile, items: ["alpha", "beta"] },
+			]);
+			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true", message: hi, items: [one] }\n');
+			expect(() => loadConfig(path)).toThrow(/exactly one of 'message', 'items', or 'itemsFile'/);
 			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true" }\n');
-			expect(() => loadConfig(path)).toThrow(/each suggestion needs/);
+			expect(() => loadConfig(path)).toThrow(/exactly one of 'message', 'items', or 'itemsFile'/);
+			writeFileSync(path, 'rules: []\nretros:\n  - { name: dup, when: "true" }\nsuggestions:\n  - { name: dup, when: "true", message: hi }\n');
+			expect(() => loadConfig(path)).toThrow(/duplicate nudge name/);
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	});
 
@@ -341,10 +366,10 @@ describe("nudge policy: turn-start and retro suggestions", () => {
 		} finally { cleanup(); }
 	});
 
-	test("retro suggestion emits retro:fire once per cooldown instead of delivering text", async () => {
+	test("top-level retro emits retro:fire once per cooldown instead of delivering text", async () => {
 		setSystemTime(new Date("2026-12-01T10:00:00Z"));
 		const { handlers, ctx, emitted, cleanup } = await boot(
-			'rules: []\nsuggestions:\n  - name: pulse\n    retro: pulse\n    when: \'since_min["pulse"] >= 5.0 && calls_since["pulse"] >= 3\'\n',
+			'rules: []\nretros:\n  - name: pulse\n    when: \'since_min["pulse"] >= 5.0 && calls_since["pulse"] >= 3\'\n',
 		);
 		try {
 			handlers.agent_start({}, ctx);
@@ -352,12 +377,40 @@ describe("nudge policy: turn-start and retro suggestions", () => {
 			expect(emitted).toEqual([]);
 			setSystemTime(new Date("2026-12-01T10:05:00Z"));
 			expect(handlers.tool_result({}, ctx)).toBeUndefined();
-			expect(emitted).toEqual([{ channel: "retro:fire", data: { name: "pulse", suggestion: "pulse" } }]);
+			expect(emitted).toEqual([{ channel: "retro:fire", data: { name: "pulse", retro: "pulse" } }]);
 			for (let i = 0; i < 4; i++) handlers.tool_result({}, ctx);
 			expect(emitted).toHaveLength(1);
 			setSystemTime(new Date("2026-12-01T10:10:00Z"));
 			handlers.tool_result({}, ctx);
 			expect(emitted).toHaveLength(2);
+		} finally { cleanup(); }
+	});
+
+	test("suggestion with items pool picks randomly without immediate repeat and applies wrapWith", async () => {
+		const { handlers, ctx, cleanup } = await boot(
+			'rules: []\nsuggestions:\n  - name: reflect\n    when: \'calls_since["reflect"] >= 1\'\n    wrapWith: "PAUSE: {item}"\n    items:\n      - Question A\n      - Question B\n',
+		);
+		try {
+			handlers.agent_start({}, ctx);
+			const first = handlers.tool_result({}, ctx)?.additionalContext as string;
+			const second = handlers.tool_result({}, ctx)?.additionalContext as string;
+			expect(first).toMatch(/^PAUSE: Question [AB]$/);
+			expect(second).toMatch(/^PAUSE: Question [AB]$/);
+			expect(second).not.toBe(first);
+		} finally { cleanup(); }
+	});
+
+	test("arbitrary totems via governor:mark drive calls_since and since_min for any custom key", async () => {
+		setSystemTime(new Date("2026-12-01T10:00:00Z"));
+		const { handlers, ctx, emitBus, cleanup } = await boot(
+			'rules: []\nsuggestions:\n  - name: after-build\n    when: \'calls_since["build-passed"] >= 2\'\n    message: "time to re-verify"\n',
+		);
+		try {
+			handlers.agent_start({}, ctx);
+			expect(handlers.tool_result({}, ctx)).toBeUndefined();
+			emitBus("governor:mark", { name: "build-passed" });
+			expect(handlers.tool_result({}, ctx)).toBeUndefined();
+			expect(handlers.tool_result({}, ctx)).toEqual({ additionalContext: "time to re-verify" });
 		} finally { cleanup(); }
 	});
 });
@@ -366,6 +419,9 @@ const env = createEnvironment();
 const vars = (over: Partial<RuleVars> = {}): RuleVars => ({
 	turns_since_suggestion: 3n,
 	mins_since_suggestion: 5,
+	turns_since_retro: 3n,
+	mins_since_retro: 5,
+	mins_since_nudge: 5,
 	since_min: {},
 	calls_since: {},
 	turns_since: {},
