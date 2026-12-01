@@ -43,6 +43,8 @@ export const ENTRY_TYPE = "session-governor";
 export const LEGACY_ENTRY_TYPE = "model-shift";
 /** Shared-bus channel published by agent-afk-omp. */
 export const AFK_CHANNEL = "afk:changed";
+/** Shared-bus channel agent-retro-omp listens on to fire one named schedule: `{ name }`. */
+export const RETRO_CHANNEL = "retro:fire";
 
 type EvalCtx = ExtensionContext;
 
@@ -62,7 +64,12 @@ export interface RuleConfig {
 export interface SuggestionConfig {
 	name: string;
 	when: string;
-	message: string;
+	/** Inline text delivered as context. Optional when `retro` is set. */
+	message?: string;
+	/** Where `when` is evaluated: after each tool result (default) or at the start of each user prompt. */
+	at?: "tool" | "turn";
+	/** Fire the named agent-retro schedule (`retro:fire` on the shared bus) instead of delivering `message`. */
+	retro?: string;
 }
 
 export interface ShiftConfig {
@@ -110,6 +117,16 @@ export interface RuleVars {
 	blocked_streak: bigint;
 	attempts_on_goal: bigint;
 	quiet_tool_calls: bigint;
+	turns_since_suggestion: bigint;
+	mins_since_suggestion: number;
+	/** Tool results flagged as errors in the current run. */
+	run_tool_errors: bigint;
+	/** User prompts since each suggestion last fired (all prompts if never), keyed by suggestion name. */
+	turns_since: Record<string, bigint>;
+	/** Minutes since each suggestion last fired (since session start if never), keyed by suggestion name. */
+	since_min: Record<string, number>;
+	/** Tool calls since each suggestion last fired (since session start if never), keyed by suggestion name. */
+	calls_since: Record<string, bigint>;
 }
 
 export interface ShiftState {
@@ -161,6 +178,12 @@ export const VARIABLES: ReadonlyArray<[keyof RuleVars, string, string]> = [
 	["blocked_streak", "int", "Agent `progress` reports of `blocked` in a row (reset by progress/done)"],
 	["attempts_on_goal", "int", "Agent `progress` reports since the last `done`, any status"],
 	["quiet_tool_calls", "int", "Tool calls since the last non-empty assistant text in this run or a suggestion"],
+	["turns_since_suggestion", "int", "User prompts since any suggestion last fired (all prompts if none)"],
+	["mins_since_suggestion", "double", "Minutes since any suggestion last fired (since session start if none)"],
+	["run_tool_errors", "int", "Tool results flagged as errors in the current run (reset when a run starts)"],
+	["turns_since", "map<string, int>", "User prompts since each named suggestion last fired, e.g. `turns_since[\"guide\"] >= 3`"],
+	["since_min", "map<string, double>", "Minutes since each named suggestion last fired, e.g. `since_min[\"pulse\"] >= 5.0`"],
+	["calls_since", "map<string, int>", "Tool calls since each named suggestion last fired, e.g. `calls_since[\"pulse\"] >= 30`"],
 ];
 
 const DEFAULT_CONFIG_PATH = join(homedir(), ".omp", "governor.yml");
@@ -199,12 +222,21 @@ export function loadConfig(path: string): ShiftConfig | undefined {
 	const suggestions: SuggestionConfig[] = [];
 	const suggestionNames = new Set<string>();
 	for (const item of (obj.suggestions ?? []) as unknown[]) {
-		if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim() || typeof item.when !== "string" || !item.when.trim() || typeof item.message !== "string" || !item.message.trim()) {
-			throw new Error(`${path}: each suggestion needs non-empty name, when, and message strings`);
+		const text = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+		if (!isRecord(item) || !text(item.name) || !text(item.when) || (!text(item.message) && !text(item.retro))) {
+			throw new Error(`${path}: each suggestion needs non-empty name, when, and message (or retro) strings`);
 		}
+		if (item.message !== undefined && item.retro !== undefined) throw new Error(`${path}: suggestion '${item.name}' takes message or retro, not both`);
+		if (item.at !== undefined && item.at !== "tool" && item.at !== "turn") throw new Error(`${path}: suggestion '${item.name}' at must be 'tool' or 'turn'`);
 		if (suggestionNames.has(item.name)) throw new Error(`${path}: duplicate suggestion name '${item.name}'`);
 		suggestionNames.add(item.name);
-		suggestions.push({ name: item.name, when: item.when, message: item.message });
+		suggestions.push({
+			name: item.name,
+			when: item.when,
+			...(text(item.message) ? { message: item.message } : {}),
+			...(item.at !== undefined ? { at: item.at } : {}),
+			...(text(item.retro) ? { retro: item.retro } : {}),
+		});
 	}
 	const prune = (obj.prune && typeof obj.prune === "object" ? obj.prune : {}) as Record<string, unknown>;
 	if (prune.foreign !== undefined) {
@@ -437,6 +469,12 @@ export default function sessionGovernorExtension(pi: ExtensionAPI) {
 	/** Most recent wire messages as the `context` hook received them, before this extension's pruning. */
 	let lastWire: readonly AgentMessage[] = [];
 	let quietToolCalls = 0;
+	/** Tool calls this session; the baseline for `calls_since`. */
+	let totalToolCalls = 0;
+	/** When each suggestion last fired, for `since_min` and `calls_since`. Cleared at every session boundary. */
+	let suggestionFires = new Map<string, { at: number; calls: number; turns: number }>();
+	let runToolErrors = 0;
+	let lastSuggestionFire: { at: number; turns: number } | undefined;
 	let runActive = false;
 	let compactionRunActive = false;
 	let pendingCompaction: { id: string; method?: string } | undefined;
@@ -478,7 +516,8 @@ export default function sessionGovernorExtension(pi: ExtensionAPI) {
 		log(String(data.event), data);
 	}
 
-	function collectVars(ctx: EvalCtx): RuleVars {
+	/** `heavy: false` skips `prunable` and `shakeable` (tokenizer passes over the whole branch), returning 0 for them. */
+	function collectVars(ctx: EvalCtx, heavy = true): RuleVars {
 		const sm = (ctx as unknown as SessionCtx).sessionManager;
 		const branch = sm?.getBranch?.() ?? [];
 		const usage = ctx.getContextUsage();
@@ -492,9 +531,25 @@ export default function sessionGovernorExtension(pi: ExtensionAPI) {
 			lastWire.length > 0
 				? lastWire
 				: branch.flatMap(e => (e.type === "message" && e.message ? [e.message as AgentMessage] : []));
+		const now = Date.now();
+		const since_min: Record<string, number> = {};
+		const calls_since: Record<string, bigint> = {};
+		const turns_since: Record<string, bigint> = {};
+		for (const s of config?.suggestions ?? []) {
+			const fired = suggestionFires.get(s.name);
+			since_min[s.name] = (now - (fired?.at ?? startedAt)) / 60_000;
+			calls_since[s.name] = BigInt(totalToolCalls - (fired?.calls ?? 0));
+			turns_since[s.name] = BigInt(branchTurns(branch) - (fired?.turns ?? 0));
+		}
 		return {
-			prunable: BigInt(prunableTokens(wire, candidateCut, cutTs, config?.epochShape)),
-			shakeable: BigInt(previewShake(branch, model).tokens),
+			since_min,
+			calls_since,
+			turns_since,
+			run_tool_errors: BigInt(runToolErrors),
+			turns_since_suggestion: BigInt(branchTurns(branch) - (lastSuggestionFire?.turns ?? 0)),
+			mins_since_suggestion: (now - (lastSuggestionFire?.at ?? startedAt)) / 60_000,
+			prunable: heavy ? BigInt(prunableTokens(wire, candidateCut, cutTs, config?.epochShape)) : 0n,
+			shakeable: heavy ? BigInt(previewShake(branch, model).tokens) : 0n,
 			blocked_streak: BigInt(progress.blocked_streak),
 			attempts_on_goal: BigInt(progress.attempts_on_goal),
 			quiet_tool_calls: BigInt(quietToolCalls),
@@ -519,6 +574,10 @@ export default function sessionGovernorExtension(pi: ExtensionAPI) {
 		const entries = ctx.sessionManager?.getEntries?.() ?? [];
 		state = restoreState(entries);
 		startedAt = firstTimestamp(entries) ?? Date.now();
+		totalToolCalls = 0;
+		runToolErrors = 0;
+		suggestionFires = new Map();
+		lastSuggestionFire = undefined;
 		log("session", { reason, configPath, configured: !!config, rules: rules.length, loadError, fired: [...state.fired], paused: state.paused });
 	};
 
@@ -547,6 +606,7 @@ export default function sessionGovernorExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", (_event, ctx) => {
 		runActive = config?.enabled === true && config.agents.includes(ctx.agent?.kind ?? "main");
 		quietToolCalls = 0;
+		runToolErrors = 0;
 	});
 
 	pi.on("assistant_message", (event, ctx) => {
@@ -554,29 +614,53 @@ export default function sessionGovernorExtension(pi: ExtensionAPI) {
 		if (event.message.content.some(block => block.type === "text" && block.text.trim())) quietToolCalls = 0;
 	});
 
-	pi.on("tool_result", (_event, ctx) => {
-		if (!runActive || !config?.enabled || !config.agents.includes(ctx.agent?.kind ?? "main")) return;
-		quietToolCalls++;
-		if (!config.suggestions.length) return;
-		const vars = collectVars(ctx);
-		for (const suggestion of config.suggestions) {
+	/** First suggestion for `at` whose condition holds, or undefined. A failing condition is logged and skipped. */
+	function matchSuggestion(ctx: EvalCtx, at: "tool" | "turn"): { suggestion: SuggestionConfig; vars: RuleVars } | undefined {
+		const candidates = (config?.suggestions ?? []).filter(s => (s.at ?? "tool") === at);
+		if (!candidates.length) return undefined;
+		const vars = collectVars(ctx, candidates.some(s => /\b(prunable|shakeable)\b/.test(s.when)));
+		for (const suggestion of candidates) {
 			try {
-				if (env.evaluate(suggestion.when, vars as unknown as Record<string, unknown>) !== true) continue;
-				quietToolCalls = 0;
-				log("suggestion", { name: suggestion.name });
-				return { additionalContext: suggestion.message };
+				if (env.evaluate(suggestion.when, vars as unknown as Record<string, unknown>) === true) return { suggestion, vars };
 			} catch (err) {
 				log("suggestion-error", { name: suggestion.name, message: String(err) });
 			}
 		}
+		return undefined;
+	}
+
+	/** Record the fire, then hand off: a retro suggestion goes to agent-retro over the bus; otherwise return its text. */
+	function fireSuggestion({ suggestion, vars }: { suggestion: SuggestionConfig; vars: RuleVars }): string | undefined {
+		const now = Date.now();
+		suggestionFires.set(suggestion.name, { at: now, calls: totalToolCalls, turns: Number(vars.turns) });
+		lastSuggestionFire = { at: now, turns: Number(vars.turns) };
+		quietToolCalls = 0;
+		log("suggestion", { name: suggestion.name, at: suggestion.at ?? "tool", retro: suggestion.retro });
+		if (suggestion.retro) {
+			pi.events.emit(RETRO_CHANNEL, { name: suggestion.retro, suggestion: suggestion.name });
+			return undefined;
+		}
+		return suggestion.message;
+	}
+
+	pi.on("tool_result", (event, ctx) => {
+		if (!runActive || !config?.enabled || !config.agents.includes(ctx.agent?.kind ?? "main")) return;
+		quietToolCalls++;
+		totalToolCalls++;
+		if (event.isError) runToolErrors++;
+		const hit = matchSuggestion(ctx, "tool");
+		const message = hit ? fireSuggestion(hit) : undefined;
+		return message ? { additionalContext: message } : undefined;
 	});
 
 	// Select on every user prompt so manual and governor model switches use the new file.
 	// Preserve the incoming prompt (including earlier extensions); never replace common policy.
-	pi.on("before_agent_start", (event, ctx) => {
-		if (!config?.enabled || (ctx.agent?.kind ?? "main") !== "main" || event.reason === "revive") return;
+	function modelInstructionsPatch(
+		event: { systemPrompt: string | string[] },
+		ctx: EvalCtx,
+	): { systemPrompt: string | string[] } | undefined {
 		const model = modelKey(ctx.model);
-		const path = config.modelInstructions[model];
+		const path = config?.modelInstructions[model];
 		if (!path) return;
 		try {
 			const text = readFileSync(path, "utf8");
@@ -589,6 +673,26 @@ export default function sessionGovernorExtension(pi: ExtensionAPI) {
 			log("model-instructions-error", { model, path, message });
 			ctx.ui.notify(`[governor] Model instructions unavailable for ${model}: ${path}: ${message}`, "warning");
 		}
+	}
+
+	/** Retro and NBW prompts are injected by extensions; they are not user turns. */
+	const isAutomatedPrompt = (prompt: unknown): boolean => {
+		if (typeof prompt !== "string") return false;
+		const head = prompt.trimStart();
+		return head.startsWith("<!-- session:") || head.startsWith("NBW #");
+	};
+
+	pi.on("before_agent_start", (event, ctx) => {
+		if (!config?.enabled || (ctx.agent?.kind ?? "main") !== "main" || event.reason === "revive") return;
+		const patch = modelInstructionsPatch(event, ctx);
+		const prompt = "prompt" in event ? event.prompt : undefined;
+		const hit = isAutomatedPrompt(prompt) ? undefined : matchSuggestion(ctx, "turn");
+		const text = hit ? fireSuggestion(hit) : undefined;
+		if (!patch && !text) return;
+		return {
+			...patch,
+			...(text ? { message: { customType: "session-governor-suggestion", content: text, display: true } } : {}),
+		};
 	});
 
 	/** Queue an evaluation; returns when this one has finished. */

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -254,8 +254,122 @@ describe("model after compaction", () => {
 	});
 });
 
+describe("nudge policy: turn-start and retro suggestions", () => {
+	/** Load the extension against a temp config; returns handlers, emitted bus events and cleanup. */
+	async function boot(yaml: string, branch: unknown[] = []) {
+		const dir = mkdtempSync(join(tmpdir(), "gov-nudge-"));
+		const oldConfig = process.env.OMP_GOVERNOR_CONFIG;
+		const oldLog = process.env.OMP_GOVERNOR_LOG;
+		const config = join(dir, "governor.yml");
+		writeFileSync(config, yaml);
+		process.env.OMP_GOVERNOR_CONFIG = config;
+		process.env.OMP_GOVERNOR_LOG = join(dir, "log.jsonl");
+		const handlers: Record<string, Function> = {};
+		const emitted: Array<{ channel: string; data: unknown }> = [];
+		const pi = {
+			on: (name: string, fn: Function) => { handlers[name] = fn; },
+			events: { on: () => {}, emit: (channel: string, data: unknown) => { emitted.push({ channel, data }); } },
+			registerCommand: () => {},
+			appendEntry: () => {},
+		};
+		governor(pi as never);
+		const ctx = { agent: { kind: "main" }, model: { provider: "provider", id: "one" }, ui: { notify: () => {} }, sessionManager: { getEntries: () => [], getBranch: () => branch }, getContextUsage: () => undefined };
+		await handlers.session_start({}, ctx);
+		const cleanup = () => {
+			setSystemTime();
+			if (oldConfig === undefined) delete process.env.OMP_GOVERNOR_CONFIG; else process.env.OMP_GOVERNOR_CONFIG = oldConfig;
+			if (oldLog === undefined) delete process.env.OMP_GOVERNOR_LOG; else process.env.OMP_GOVERNOR_LOG = oldLog;
+			rmSync(dir, { recursive: true, force: true });
+		};
+		return { handlers, ctx, emitted, cleanup };
+	}
+	const user = (text: string) => ({ type: "message", message: { role: "user", content: text, timestamp: 1 } });
+
+	test("validates at and retro fields", () => {
+		const dir = mkdtempSync(join(tmpdir(), "gov-nudge-config-"));
+		try {
+			const path = join(dir, "governor.yml");
+			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true", at: turn, message: hi }\n  - { name: b, when: "true", retro: pulse }\n');
+			expect(loadConfig(path)?.suggestions).toEqual([
+				{ name: "a", when: "true", at: "turn", message: "hi" },
+				{ name: "b", when: "true", retro: "pulse" },
+			]);
+			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true", at: run, message: hi }\n');
+			expect(() => loadConfig(path)).toThrow(/at must be/);
+			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true", message: hi, retro: pulse }\n');
+			expect(() => loadConfig(path)).toThrow(/message or retro, not both/);
+			writeFileSync(path, 'rules: []\nsuggestions:\n  - { name: a, when: "true" }\n');
+			expect(() => loadConfig(path)).toThrow(/each suggestion needs/);
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	});
+
+	test("turn-start suggestion fires on the cooldown, skips automated prompts and never fires after tool results", async () => {
+		const branch: unknown[] = [];
+		const { handlers, ctx, cleanup } = await boot(
+			'rules: []\nsuggestions:\n  - name: guide\n    at: turn\n    when: turns == 0 || turns_since_suggestion >= 2\n    message: keep DRW in mind\n',
+			branch,
+		);
+		try {
+			const event = { reason: "prompt", systemPrompt: ["base"], prompt: "hello" };
+			expect(handlers.before_agent_start(event, ctx)).toEqual({
+				message: { customType: "session-governor-suggestion", content: "keep DRW in mind", display: true },
+			});
+			branch.push(user("one"));
+			expect(handlers.before_agent_start(event, ctx)).toBeUndefined();
+			branch.push(user("two"));
+			expect(handlers.before_agent_start({ ...event, prompt: "<!-- session:abc --> Turn Retro" }, ctx)).toBeUndefined();
+			expect(handlers.before_agent_start({ ...event, reason: "revive" }, ctx)).toBeUndefined();
+			expect(handlers.before_agent_start(event, ctx)?.message?.content).toBe("keep DRW in mind");
+			handlers.agent_start({}, ctx);
+			for (let i = 0; i < 3; i++) expect(handlers.tool_result({}, ctx)).toBeUndefined();
+		} finally { cleanup(); }
+	});
+
+	test("run_tool_errors counts error results, resets with each run, and calls_since sets the cooldown", async () => {
+		const { handlers, ctx, cleanup } = await boot(
+			'rules: []\nsuggestions:\n  - name: fix\n    when: run_tool_errors >= 2 && calls_since["fix"] >= 3 && turns_since["fix"] >= 0\n    message: slow down\n',
+		);
+		try {
+			handlers.agent_start({}, ctx);
+			expect(handlers.tool_result({ isError: true }, ctx)).toBeUndefined();
+			expect(handlers.tool_result({ isError: false }, ctx)).toBeUndefined();
+			expect(handlers.tool_result({ isError: true }, ctx)).toEqual({ additionalContext: "slow down" });
+			expect(handlers.tool_result({ isError: true }, ctx)).toBeUndefined();
+			handlers.agent_start({}, ctx);
+			expect(handlers.tool_result({ isError: true }, ctx)).toBeUndefined(); // one error in the new run
+			expect(handlers.tool_result({ isError: true }, ctx)).toEqual({ additionalContext: "slow down" }); // two errors, cooldown over
+		} finally { cleanup(); }
+	});
+
+	test("retro suggestion emits retro:fire once per cooldown instead of delivering text", async () => {
+		setSystemTime(new Date("2026-12-01T10:00:00Z"));
+		const { handlers, ctx, emitted, cleanup } = await boot(
+			'rules: []\nsuggestions:\n  - name: pulse\n    retro: pulse\n    when: \'since_min["pulse"] >= 5.0 && calls_since["pulse"] >= 3\'\n',
+		);
+		try {
+			handlers.agent_start({}, ctx);
+			for (let i = 0; i < 4; i++) expect(handlers.tool_result({}, ctx)).toBeUndefined();
+			expect(emitted).toEqual([]);
+			setSystemTime(new Date("2026-12-01T10:05:00Z"));
+			expect(handlers.tool_result({}, ctx)).toBeUndefined();
+			expect(emitted).toEqual([{ channel: "retro:fire", data: { name: "pulse", suggestion: "pulse" } }]);
+			for (let i = 0; i < 4; i++) handlers.tool_result({}, ctx);
+			expect(emitted).toHaveLength(1);
+			setSystemTime(new Date("2026-12-01T10:10:00Z"));
+			handlers.tool_result({}, ctx);
+			expect(emitted).toHaveLength(2);
+		} finally { cleanup(); }
+	});
+});
+
 const env = createEnvironment();
 const vars = (over: Partial<RuleVars> = {}): RuleVars => ({
+	turns_since_suggestion: 3n,
+	mins_since_suggestion: 5,
+	since_min: {},
+	calls_since: {},
+	turns_since: {},
+	run_tool_errors: 0n,
 	turns_since_prune: 3n,
 	prunable: 0n,
 	shakeable: 0n,

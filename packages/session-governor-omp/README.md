@@ -63,24 +63,44 @@ is disabled when the governor is disabled. Use `/governor reload` after editing 
 content changes are picked up on the next prompt. Model switches during tool-only continuations do
 not update the instructions until the next user prompt.
 
-## Suggestions during a run
+## Nudges: suggestions and retros
 
-Suggestions use CEL conditions and trusted inline messages in `~/.omp/governor.yml`:
+A suggestion is a CEL condition plus an action. It replaces fixed timers and counters: you write when a
+nudge is due in terms of session state, and the governor keeps the books.
 
 ```yaml
 suggestions:
-  - name: quiet-progress
+  - name: quiet-progress          # message: passive context after the tool batch
     when: 'quiet_tool_calls >= 10'
     message: "The user hasn't heard from you in a while: say briefly what you are doing, then continue."
+  - name: guide                   # at: turn: delivered at the start of a user prompt
+    at: turn
+    when: 'turns == 0 || turns_since["guide"] >= 3'
+    message: "Check existing tools before writing new ones."
+  - name: pulse                   # retro: hand the prompt to an agent-retro schedule
+    retro: pulse
+    when: 'since_min["pulse"] >= 5.0 && calls_since["pulse"] >= 30 && mins_since_suggestion >= 1.0'
 ```
 
-The governor counts completed tool calls during an active run. Non-empty assistant text resets the count;
-thinking blocks do not, because their visibility depends on the client. A suggestion also resets it. The
-first matching suggestion is delivered as passive context after the tool batch, without interrupting it
-or touching the user's editor. Rules can use the governor's CEL variables, including `model` and `agent`.
-The normal `enabled` and `agents` settings apply. Conditions are checked on each tool result, not on a
-timer; an individual long-running tool cannot be interrupted by this feature. Use `/governor reload`
-after editing the configuration. The existing timed `agent-suggester-omp` remains separate.
+| Field | Meaning |
+|---|---|
+| `name` | Unique. Keys the `since_min`, `calls_since` and `turns_since` maps. |
+| `when` | CEL, must be `bool`. Checked on each tool result, or at each user prompt for `at: turn`. |
+| `message` | Trusted inline text. Exactly one of `message` or `retro` is required. |
+| `retro` | Name of an `agent-retro-omp` schedule with `trigger: external`. The governor emits `retro:fire` on the shared bus and agent-retro renders and delivers the prompt (activity summary, prompt pool, `deliverAs`). |
+| `at` | `tool` (default) or `turn`. `turn` skips revived subagents and the retro and NBW prompts that extensions inject. |
+
+The first matching suggestion wins per evaluation, so list the longest cadence first. There is no built-in
+cooldown: a condition that stays true fires again on the next tool result. Write the cooldown into `when`
+with `since_min`, `calls_since` or `turns_since`, which count from the nudge's own last fire (or from session
+start). `mins_since_suggestion >= 1.0` keeps any two nudges apart.
+
+The governor counts completed tool calls during an active run. Non-empty assistant text resets
+`quiet_tool_calls`; thinking blocks do not, because their visibility depends on the client. A suggestion also
+resets it. Delivery never interrupts the tool batch or touches the user's editor. The normal `enabled` and
+`agents` settings apply. An individual long-running tool cannot be interrupted by this feature. Use
+`/governor reload` after editing the configuration. `agent-suggester-omp` can still deliver a fixed guidance
+list on its own schedule; use it when you do not need a condition.
 
 ## Config
 
@@ -192,6 +212,15 @@ Wire pruning lowers the billed token count only. Native compaction triggers on `
 | `model` | string | Current model as `provider/id` |
 | `agent` | string | `main` or `sub` |
 | `afk` | bool | AFK mode state (from `agent-afk-omp`) |
+| `blocked_streak` | int | Agent `progress` reports of `blocked` in a row (reset by `progress`/`done`) |
+| `attempts_on_goal` | int | Agent `progress` reports since the last `done`, any status |
+| `quiet_tool_calls` | int | Tool calls since the last non-empty assistant text in this run, or since a suggestion |
+| `run_tool_errors` | int | Tool results flagged as errors in the current run |
+| `turns_since_suggestion` | int | User prompts since any suggestion last fired |
+| `mins_since_suggestion` | double | Minutes since any suggestion last fired (since session start if none) |
+| `since_min` | map&lt;string, double&gt; | Minutes since each named suggestion last fired, e.g. `since_min["pulse"] >= 5.0` |
+| `calls_since` | map&lt;string, int&gt; | Tool calls since each named suggestion last fired |
+| `turns_since` | map&lt;string, int&gt; | User prompts since each named suggestion last fired |
 
 ## Commands
 
