@@ -28,16 +28,50 @@ describe("extractSystemTags", () => {
 });
 
 describe("WireAuditTracker", () => {
-	test("multiset counting suppresses history repeats yet surfaces a second '.' Continue later", () => {
+	test("tail-only slicing never replays historical blocks on session resume", () => {
 		const tracker = new WireAuditTracker();
-		const contMsg = { role: "user", content: "<system-notice>\nContinue.\n</system-notice>" };
+		const oldNotice = { role: "developer", content: "<system-notice>\nContinue.\n</system-notice>" };
+		const oldReminder = { role: "user", content: "<system-reminder>Today: 2026-12-01</system-reminder>\nHi" };
+		const oldCustom = {
+			role: "custom",
+			customType: "eval-state-context",
+			display: false,
+			content: "<system-reminder>Old eval state</system-reminder>",
+		};
+		const newEval = {
+			role: "custom",
+			customType: "eval-state-context",
+			display: false,
+			content: "<system-reminder>Fresh eval state</system-reminder>",
+		};
+		const newContinue = { role: "developer", content: "<system-notice>\nContinue.\n</system-notice>" };
 
-		// Turn 1: user presses '.' -> emitted once
+		// Simulates resuming a long session and pressing '.' right after restart
+		const res = tracker.auditContextMessages([
+			oldReminder,
+			oldCustom,
+			oldNotice,
+			{ role: "assistant", content: "Previous session reply." },
+			newEval,
+			newContinue,
+		]);
+
+		// MUST emit ONLY the 2 new items after the last assistant message — zero history replay!
+		expect(res).toHaveLength(2);
+		expect(res[0].label).toBe("system-reminder (eval-state-context)");
+		expect(res[0].preview).toBe("Fresh eval state");
+		expect(res[1].label).toBe("system-notice");
+		expect(res[1].preview).toBe("Continue.");
+	});
+
+	test("surfaces a second '.' Continue on a later turn once assistant replies", () => {
+		const tracker = new WireAuditTracker();
+		const contMsg = { role: "developer", content: "<system-notice>\nContinue.\n</system-notice>" };
+
 		const t1 = tracker.auditContextMessages([contMsg]);
 		expect(t1).toHaveLength(1);
-		expect(t1[0].kind).toBe("system-notice");
 
-		// Turn 2: same history + normal reply -> NOT re-emitted
+		// Normal reply without hidden injections -> emits nothing
 		const t2 = tracker.auditContextMessages([
 			contMsg,
 			{ role: "assistant", content: "Done." },
@@ -45,49 +79,96 @@ describe("WireAuditTracker", () => {
 		]);
 		expect(t2).toHaveLength(0);
 
-		// Turn 3: user presses '.' a second time -> emitted again!
+		// Second '.' after another assistant reply -> emitted cleanly!
 		const t3 = tracker.auditContextMessages([
 			contMsg,
 			{ role: "assistant", content: "Done." },
 			{ role: "user", content: "Thanks" },
+			{ role: "assistant", content: "Welcome." },
 			contMsg,
 		]);
 		expect(t3).toHaveLength(1);
 		expect(t3[0].kind).toBe("system-notice");
 	});
 
-	test("deduplicates blocks already seen in context when before_provider_request fires", () => {
+	test("canonical body dedup prevents double-emission across context and before_provider_request (Gemini/Anthropic)", () => {
 		const tracker = new WireAuditTracker();
-		const notice = "<system-notice>\nContinue.\n</system-notice>";
+		const evalText = "<system-reminder>\nEval runtime state is host-retained.\n</system-reminder>";
+		const contText = "<system-notice>\nContinue.\n</system-notice>";
 
-		const fromContext = tracker.auditContextMessages([{ role: "user", content: notice }]);
-		expect(fromContext).toHaveLength(1);
+		// 1. context sees custom eval-state-context + developer Continue
+		const fromContext = tracker.auditContextMessages([
+			{ role: "assistant", content: "Prior reply" },
+			{ role: "custom", customType: "eval-state-context", display: false, content: evalText },
+			{ role: "developer", content: contText },
+		]);
+		expect(fromContext).toHaveLength(2);
 
-		// Same notice now serialized into provider payload -> should NOT double-emit
+		// 2. 20ms later, before_provider_request sees Gemini serialized contents with the same text -> ZERO duplicates!
 		const fromWire = tracker.auditProviderPayload({
-			system: "You are Jeeves.",
-			messages: [{ role: "user", content: [{ type: "text", text: notice }] }],
+			systemInstruction: { parts: [{ text: "You are Jeeves." }] },
+			contents: [
+				{ role: "model", parts: [{ text: "Prior reply" }] },
+				{ role: "user", parts: [{ text: `${evalText}\n${contText}` }] },
+			],
 		});
 		expect(fromWire).toHaveLength(0);
 
-		// Late-injected notice only present in provider payload -> IS emitted
-		const lateWire = tracker.auditProviderPayload({
-			system: "You are Jeeves.",
-			messages: [
-				{ role: "user", content: [{ type: "text", text: notice }] },
-				{ role: "user", content: [{ type: "text", text: "<system-reminder>Eval state</system-reminder>" }] },
+		// 3. A genuinely late-injected block not seen in context IS still caught
+		const fromLateWire = tracker.auditProviderPayload({
+			systemInstruction: { parts: [{ text: "You are Jeeves." }] },
+			contents: [
+				{ role: "model", parts: [{ text: "Prior reply" }] },
+				{ role: "user", parts: [{ text: `${evalText}\n${contText}\n<system-reminder>Late wire note</system-reminder>` }] },
 			],
 		});
-		expect(lateWire).toHaveLength(1);
-		expect(lateWire[0].kind).toBe("system-reminder");
+		expect(fromLateWire).toHaveLength(1);
+		expect(fromLateWire[0].preview).toBe("Late wire note");
 	});
 
-	test("surfaces display: false custom messages and ignores assistant/toolResult text", () => {
+	test("ignores OMP ephemeral side-channel requests and preserves systemPrompt baseline", () => {
+		const tracker = new WireAuditTracker();
+
+		// Turn 1 real request sets baseline system prompt
+		expect(
+			tracker.auditProviderPayload({
+				system: "Real base system prompt.",
+				messages: [{ role: "user", content: "Hello" }],
+			}),
+		).toHaveLength(0);
+
+		// Background ephemeral side-channel call (different system prompt + side-channel reminder)
+		expect(
+			tracker.auditProviderPayload({
+				system: "Tiny helper prompt",
+				messages: [
+					{ role: "assistant", content: "Hi" },
+					{
+						role: "user",
+						content: "<system-reminder>Ephemeral side-channel turn; reuses current conversation context.</system-reminder>",
+					},
+				],
+			}),
+		).toHaveLength(0);
+
+		// Next real turn with unchanged real system prompt -> ZERO false systemPrompt diff!
+		expect(
+			tracker.auditProviderPayload({
+				system: "Real base system prompt.",
+				messages: [
+					{ role: "assistant", content: "Hi" },
+					{ role: "user", content: "Next real message" },
+				],
+			}),
+		).toHaveLength(0);
+	});
+
+	test("surfaces display: false custom messages and ignores toolResult text", () => {
 		const tracker = new WireAuditTracker();
 		const res = tracker.auditContextMessages([
+			{ role: "assistant", content: "<system-notice>Quoted by model</system-notice>" },
 			{ role: "custom", customType: "stealth-ext", display: false, content: "Secret instruction" },
 			{ role: "custom", customType: "wire-audit", display: false, content: "Self ignored" },
-			{ role: "assistant", content: "<system-notice>Quoted by model</system-notice>" },
 			{ role: "toolResult", content: [{ type: "text", text: "<system-notice>From file read</system-notice>" }] },
 		]);
 		expect(res).toHaveLength(1);
@@ -101,9 +182,7 @@ describe("WireAuditTracker", () => {
 		expect(extractProviderSystemPrompt({ instructions: "O" })).toBe("O");
 
 		const tracker = new WireAuditTracker();
-		// Turn 1 sets baseline silently
 		expect(tracker.auditProviderPayload({ system: "Base prompt." })).toHaveLength(0);
-		// Turn 2 detects extension append
 		const d = tracker.auditProviderPayload({ system: "Base prompt.\nUse concise replies." });
 		expect(d).toHaveLength(1);
 		expect(d[0].kind).toBe("system-prompt-diff");
@@ -126,7 +205,7 @@ describe("wireAuditExtension hook integration", () => {
 		wireAuditExtension(pi as never);
 
 		handlers.get("context")?.({
-			messages: [{ role: "user", content: "<system-notice>Continue.</system-notice>" }],
+			messages: [{ role: "developer", content: "<system-notice>Continue.</system-notice>" }],
 		});
 		handlers.get("tool_result")?.({
 			toolName: "bash",

@@ -1,6 +1,6 @@
 # wire-audit-omp
 
-Generic visibility layer for Oh My Pi (OMP). Surfaces hidden prompts and synthetic wire injections sent to the LLM as compact dimmed transcript lines (`excludeFromContext: true`, zero extra LLM tokens). Press **Ctrl+O** on any `[wire-audit → llm]` line to expand the full verbatim payload.
+Generic visibility layer for Oh My Pi (OMP). Surfaces hidden prompts and synthetic wire injections sent to the LLM **on the current turn** (strictly after the last assistant reply; never replays old session history on resume and ignores background ephemeral side-channel calls). Rendered as compact dimmed transcript lines (`excludeFromContext: true`, zero extra LLM tokens) drawn when the turn settles per OMP's `excludeFromContext` lifecycle. Press **Ctrl+O** on any `[wire-audit → llm]` line to expand the full verbatim payload.
 
 ## What it catches
 

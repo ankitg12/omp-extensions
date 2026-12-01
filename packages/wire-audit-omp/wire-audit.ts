@@ -1,16 +1,25 @@
 /**
  * wire-audit-omp — generic visibility layer for Oh My Pi (OMP).
  *
- * Surfaces everything sent to the LLM that the TUI normally hides:
+ * Surfaces hidden/synthetic blocks sent to the LLM on the CURRENT turn only:
  *   1. OMP core <system-notice>, <system-reminder>, <system-interrupt>, <system-instruction>
  *      blocks (including '.' -> Continue, TTSR rule violations, eval runtime snapshots, interjections).
  *   2. Hidden custom messages (`display: false`) injected by any extension.
  *   3. `tool_result` `additionalContext` injected by any middleware extension.
- *   4. Late wire-stage blocks and `systemPrompt` diffs in `before_provider_request`
+ *   4. Mid-session `systemPrompt` diffs in `before_provider_request`
  *      (Anthropic, Gemini, OpenAI Chat & Responses shapes).
  *
- * Rendered as compact dimmed transcript lines (`excludeFromContext: true`, zero tokens to LLM).
- * Expand with Ctrl+O to inspect full verbatim payloads.
+ * Key invariants:
+ *   - Tail-only slicing: only inspects messages AFTER the last assistant/model reply, so
+ *     session resume/restart never replays historical notices or reminders.
+ *   - Canonical body deduplication: `context` (`hidden custom`) and `before_provider_request`
+ *     (serialized wire `<system-*>`) hash the same normalized body so a block never emits twice.
+ *   - Skips OMP ephemeral side-channel requests (`Ephemeral side-channel turn`) so background
+ *     composer-prediction/helper calls neither spam the transcript nor skew `systemPrompt` diffs.
+ *   - Zero LLM token cost (`excludeFromContext: true`; expand verbatim payload with Ctrl+O).
+ *     Note: per OMP's `excludeFromContext` contract, rows emitted during a live run are drawn
+ *     when the turn settles.
+ *
  * Register LAST in config.yml extensions so middleware hooks run after all other extensions.
  */
 
@@ -31,13 +40,23 @@ export interface AuditEntry {
 	label: string;
 	preview: string;
 	fullText: string;
-	fingerprint: string;
+	canonicalKey: string;
 }
 
 const SYSTEM_TAG_RE = /<(system-notice|system-reminder|system-interrupt|system-instruction)(\s+[^>]*)?>([\s\S]*?)<\/\1>/g;
+const EPHEMERAL_SIDE_CHANNEL_MARKER = "Ephemeral side-channel turn";
 
 function hashText(text: string): string {
 	return createHash("sha1").update(text).digest("hex").slice(0, 12);
+}
+
+/** Normalize body text by stripping outer `<system-*>` wrapper tags and collapsing whitespace. */
+export function canonicalBodyKey(text: string): string {
+	const stripped = text
+		.replace(/<\/?(system-notice|system-reminder|system-interrupt|system-instruction)(?:\s+[^>]*)?>/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	return hashText(stripped);
 }
 
 export function oneLinePreview(text: string, maxChars = 110): string {
@@ -58,7 +77,6 @@ function parseTagAttrs(rawAttrs: string | undefined): string {
 /** Extract OMP synthetic XML tags from a text string, ignoring fenced code blocks. */
 export function extractSystemTags(text: string): AuditEntry[] {
 	if (!text || !text.includes("<system-")) return [];
-	// Strip fenced code blocks so quoted documentation or source never false-positives.
 	const scrubbed = text.replace(/```[\s\S]*?```/g, "");
 	const out: AuditEntry[] = [];
 	for (const match of scrubbed.matchAll(SYSTEM_TAG_RE)) {
@@ -72,7 +90,7 @@ export function extractSystemTags(text: string): AuditEntry[] {
 			label: `${kind}${attrSuffix}`,
 			preview: oneLinePreview(body),
 			fullText,
-			fingerprint: `${kind}:${hashText(fullText)}`,
+			canonicalKey: canonicalBodyKey(body),
 		});
 	}
 	return out;
@@ -100,12 +118,10 @@ export function extractProviderSystemPrompt(payload: unknown): string {
 	if (!payload || typeof payload !== "object") return "";
 	const p = payload as Record<string, unknown>;
 
-	// Anthropic: payload.system (string or [{ type: "text", text }])
 	if (p.system !== undefined) {
 		const texts = extractMessageTexts(p.system);
 		if (texts.length > 0) return texts.join("\n");
 	}
-	// Gemini / Vertex: payload.systemInstruction ({ parts: [{ text }] } or string)
 	if (p.systemInstruction !== undefined) {
 		if (typeof p.systemInstruction === "string") return p.systemInstruction;
 		if (p.systemInstruction && typeof p.systemInstruction === "object") {
@@ -114,10 +130,8 @@ export function extractProviderSystemPrompt(payload: unknown): string {
 			if (texts.length > 0) return texts.join("\n");
 		}
 	}
-	// OpenAI Responses API: payload.instructions
 	if (typeof p.instructions === "string") return p.instructions;
 
-	// OpenAI Chat / generic: leading system or developer messages
 	const msgs = Array.isArray(p.messages) ? p.messages : Array.isArray(p.input) ? p.input : [];
 	const sysChunks: string[] = [];
 	for (const m of msgs) {
@@ -130,9 +144,24 @@ export function extractProviderSystemPrompt(payload: unknown): string {
 	return sysChunks.join("\n");
 }
 
-/** Extract non-assistant wire messages across Anthropic/OpenAI (`messages`/`input`) and Gemini (`contents`). */
-export function extractWireNonAssistantTexts(payload: unknown): string[] {
-	if (!payload || typeof payload !== "object") return [];
+/** Slice an array of messages to only those strictly AFTER the last assistant/model message. */
+function sliceAfterLastAssistant<T>(messages: T[]): { tail: T[]; lastAssistantIndex: number } {
+	let lastAssistantIndex = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const item = messages[i];
+		if (!item || typeof item !== "object") continue;
+		const role = (item as Record<string, unknown>).role;
+		if (role === "assistant" || role === "model") {
+			lastAssistantIndex = i;
+			break;
+		}
+	}
+	return { tail: messages.slice(lastAssistantIndex + 1), lastAssistantIndex };
+}
+
+/** Extract non-assistant wire message texts strictly after the last assistant/model message. */
+export function extractWireTailTexts(payload: unknown): { texts: string[]; lastAssistantIndex: number } {
+	if (!payload || typeof payload !== "object") return { texts: [], lastAssistantIndex: -1 };
 	const p = payload as Record<string, unknown>;
 	const list = Array.isArray(p.messages)
 		? p.messages
@@ -141,13 +170,12 @@ export function extractWireNonAssistantTexts(payload: unknown): string[] {
 			: Array.isArray(p.input)
 				? p.input
 				: [];
-	const out: string[] = [];
-	for (const m of list) {
+	const { tail, lastAssistantIndex } = sliceAfterLastAssistant(list);
+	const texts: string[] = [];
+	for (const m of tail) {
 		if (!m || typeof m !== "object") continue;
 		const rec = m as Record<string, unknown>;
 		const role = typeof rec.role === "string" ? rec.role : "";
-		if (role === "assistant" || role === "model") continue;
-		// Skip raw tool/function responses so reading source code containing tags never false-positives.
 		if (role === "tool" || role === "toolResult" || role === "function") continue;
 		const parts = rec.parts ?? rec.content;
 		if (Array.isArray(parts)) {
@@ -155,14 +183,14 @@ export function extractWireNonAssistantTexts(payload: unknown): string[] {
 				if (!part || typeof part !== "object") continue;
 				const prec = part as Record<string, unknown>;
 				if (prec.type === "tool_result" || prec.functionResponse !== undefined) continue;
-				if (typeof prec.text === "string") out.push(prec.text);
-				else if (typeof prec.input_text === "string") out.push(prec.input_text);
+				if (typeof prec.text === "string") texts.push(prec.text);
+				else if (typeof prec.input_text === "string") texts.push(prec.input_text);
 			}
 		} else if (typeof parts === "string") {
-			out.push(parts);
+			texts.push(parts);
 		}
 	}
-	return out;
+	return { texts, lastAssistantIndex };
 }
 
 /** Compute a concise diff summary when the system prompt changes between turns. */
@@ -174,7 +202,6 @@ export function diffSystemPrompt(prev: string, next: string): AuditEntry | null 
 	if (next.startsWith(prev)) {
 		addedText = next.slice(prev.length).trim();
 	} else {
-		// Find first differing line to highlight what changed.
 		const prevLines = new Set(prev.split("\n"));
 		const newLines = next.split("\n").filter(l => l.trim() && !prevLines.has(l));
 		addedText = newLines.join("\n").trim();
@@ -187,45 +214,60 @@ export function diffSystemPrompt(prev: string, next: string): AuditEntry | null 
 		label: `systemPrompt (${sign}${delta} chars)`,
 		preview,
 		fullText: addedText || `systemPrompt changed (${prev.length} -> ${next.length} chars)`,
-		fingerprint: `system-prompt-diff:${hashText(next)}`,
+		canonicalKey: `sysdiff:${hashText(next)}`,
 	};
 }
 
 /**
- * Stateful per-session tracker using multiset occurrence counting so:
- *  - historical blocks already seen on earlier turns are never re-emitted, AND
- *  - repeated identical injections on later turns (e.g. pressing '.' twice) ARE emitted every time.
+ * Per-turn tracker with tail-only slicing and canonical body deduplication:
+ *  - Only inspects messages AFTER the last assistant/model reply (never replays session history).
+ *  - Deduplicates within the current turn by normalized body hash across `context` and `before_provider_request`.
+ *  - Resets per-turn dedup whenever the assistant boundary advances (`beginTurn()` or higher assistant index).
  */
 export class WireAuditTracker {
-	private seenCounts = new Map<string, number>();
+	private turnSeenKeys = new Set<string>();
+	private lastContextAssistantIdx = -2;
 	private lastSystemPrompt = "";
 	public totalEmitted = 0;
 	public lastEntries: AuditEntry[] = [];
 
 	reset(): void {
-		this.seenCounts.clear();
+		this.turnSeenKeys.clear();
+		this.lastContextAssistantIdx = -2;
 		this.lastSystemPrompt = "";
 		this.lastEntries = [];
 	}
 
-	private collectNewFromMultiset(entries: AuditEntry[]): AuditEntry[] {
-		const countsNow = new Map<string, number>();
+	beginTurn(): void {
+		this.turnSeenKeys.clear();
+	}
+
+	private dedupeForTurn(entries: AuditEntry[]): AuditEntry[] {
 		const fresh: AuditEntry[] = [];
 		for (const e of entries) {
-			const nextCount = (countsNow.get(e.fingerprint) ?? 0) + 1;
-			countsNow.set(e.fingerprint, nextCount);
-			const prevSeen = this.seenCounts.get(e.fingerprint) ?? 0;
-			if (nextCount > prevSeen) {
-				fresh.push(e);
-				this.seenCounts.set(e.fingerprint, nextCount);
-			}
+			if (this.turnSeenKeys.has(e.canonicalKey)) continue;
+			this.turnSeenKeys.add(e.canonicalKey);
+			fresh.push(e);
 		}
 		return fresh;
 	}
 
 	auditContextMessages(messages: unknown[]): AuditEntry[] {
+		const { tail, lastAssistantIndex } = sliceAfterLastAssistant(messages);
+		if (lastAssistantIndex !== this.lastContextAssistantIdx) {
+			this.turnSeenKeys.clear();
+			this.lastContextAssistantIdx = lastAssistantIndex;
+		}
+
+		// Skip ephemeral side-channel requests entirely.
+		for (const raw of tail) {
+			if (!raw || typeof raw !== "object") continue;
+			const texts = extractMessageTexts((raw as Record<string, unknown>).content);
+			if (texts.some(t => t.includes(EPHEMERAL_SIDE_CHANNEL_MARKER))) return [];
+		}
+
 		const found: AuditEntry[] = [];
-		for (const raw of messages) {
+		for (const raw of tail) {
 			if (!raw || typeof raw !== "object") continue;
 			const msg = raw as Record<string, unknown>;
 			if (msg.customType === "wire-audit" || msg.excludeFromContext === true) continue;
@@ -236,44 +278,60 @@ export class WireAuditTracker {
 				const text = extractMessageTexts(msg.content).join("\n").trim();
 				if (text) {
 					const ctype = typeof msg.customType === "string" ? msg.customType : "custom";
-					found.push({
-						kind: "hidden-custom",
-						label: `hidden custom (${ctype})`,
-						preview: oneLinePreview(text),
-						fullText: text,
-						fingerprint: `hidden-custom:${ctype}:${hashText(text)}`,
-					});
+					// If the custom message wraps a `<system-*>` tag, unwrap its preview cleanly.
+					const tags = extractSystemTags(text);
+					if (tags.length > 0) {
+						for (const t of tags) {
+							found.push({
+								...t,
+								label: `${t.kind} (${ctype})`,
+							});
+						}
+					} else {
+						found.push({
+							kind: "hidden-custom",
+							label: `hidden custom (${ctype})`,
+							preview: oneLinePreview(text),
+							fullText: text,
+							canonicalKey: canonicalBodyKey(text),
+						});
+					}
 				}
 				continue;
 			}
 
-			// 2. Skip assistant messages and raw tool results (prevents false positives on file contents)
-			if (role === "assistant" || role === "toolResult" || role === "tool") continue;
+			// 2. Skip raw tool results (prevents false positives on file contents)
+			if (role === "toolResult" || role === "tool") continue;
 
-			// 3. Scan user / custom / developer / system messages for OMP synthetic XML tags
+			// 3. Scan user / developer / custom / system messages for OMP synthetic XML tags
 			for (const text of extractMessageTexts(msg.content)) {
 				found.push(...extractSystemTags(text));
 			}
 		}
-		return this.record(this.collectNewFromMultiset(found));
+		return this.record(this.dedupeForTurn(found));
 	}
 
 	auditProviderPayload(payload: unknown): AuditEntry[] {
+		const { texts } = extractWireTailTexts(payload);
+
+		// Never audit or update systemPrompt baseline on OMP internal side-channel turns.
+		if (texts.some(t => t.includes(EPHEMERAL_SIDE_CHANNEL_MARKER))) return [];
+
 		const fresh: AuditEntry[] = [];
 
-		// 1. Catch any late-injected OMP synthetic tags added after `context`
+		// 1. Catch any late-injected OMP synthetic tags added after `context` (canonical dedup prevents repeats)
 		const wireTags: AuditEntry[] = [];
-		for (const text of extractWireNonAssistantTexts(payload)) {
+		for (const text of texts) {
 			wireTags.push(...extractSystemTags(text));
 		}
-		fresh.push(...this.collectNewFromMultiset(wireTags));
+		fresh.push(...this.dedupeForTurn(wireTags));
 
-		// 2. Diff system prompt across turns (turn 1 establishes baseline)
+		// 2. Diff system prompt across real turns (first real turn establishes baseline)
 		const sysPrompt = extractProviderSystemPrompt(payload);
 		if (sysPrompt) {
 			if (this.lastSystemPrompt && sysPrompt !== this.lastSystemPrompt) {
 				const diff = diffSystemPrompt(this.lastSystemPrompt, sysPrompt);
-				if (diff) fresh.push(diff);
+				if (diff) fresh.push(...this.dedupeForTurn([diff]));
 			}
 			this.lastSystemPrompt = sysPrompt;
 		}
@@ -289,9 +347,9 @@ export class WireAuditTracker {
 			label: `tool_result.additionalContext (${toolName})`,
 			preview: oneLinePreview(text),
 			fullText: text,
-			fingerprint: `tool-context:${toolName}:${hashText(text)}`,
+			canonicalKey: canonicalBodyKey(text),
 		};
-		return this.record([entry]);
+		return this.record(this.dedupeForTurn([entry]));
 	}
 
 	private record(entries: AuditEntry[]): AuditEntry[] {
@@ -382,6 +440,7 @@ export default function wireAuditExtension(pi: ExtensionAPI) {
 	pi.on("session_switch", () => tracker.reset());
 	pi.on("session_tree", () => tracker.reset());
 	pi.on("session_compact", () => tracker.reset());
+	pi.on("turn_start", () => tracker.beginTurn());
 
 	pi.on("context", event => {
 		if (!enabled || !Array.isArray(event?.messages)) return undefined;
