@@ -45,10 +45,12 @@ export function copyToClipboard(text: string): ClipboardResult {
 	let lastError = "No clipboard utility found (install wl-copy or xclip)";
 	for (const candidate of candidateCommands()) {
 		try {
+			// Use "ignore" for stdout/stderr: wl-copy and xclip fork background daemons
+			// that inherit open pipe FDs and would otherwise stall spawnSync until timeout.
 			const res = spawnSync(candidate.cmd, candidate.args, {
 				input: text,
 				encoding: "utf8",
-				stdio: ["pipe", "ignore", "pipe"],
+				stdio: ["pipe", "ignore", "ignore"],
 				timeout: 3000,
 			});
 			if (!res.error && res.status === 0) {
@@ -57,8 +59,8 @@ export function copyToClipboard(text: string): ClipboardResult {
 			if (res.error) {
 				const err = res.error as NodeJS.ErrnoException;
 				if (err.code !== "ENOENT") lastError = `${candidate.name}: ${err.message}`;
-			} else if (res.stderr?.trim()) {
-				lastError = `${candidate.name}: ${res.stderr.trim()}`;
+			} else if (res.status !== 0) {
+				lastError = `${candidate.name}: exited with status ${res.status ?? "unknown"}`;
 			}
 		} catch (err) {
 			lastError = `${candidate.name}: ${err instanceof Error ? err.message : String(err)}`;
