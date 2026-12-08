@@ -6,8 +6,14 @@ OMP 19.2.1+ extension that adds:
 3. **Flexible prediction model (`/pm`)** — choose `"native"` (active session model via `ctx.runEphemeralTurn` with prompt-cache hits and configurable timeout), any fast/low-cost model in your registry over a compact recent-turn tail, or `"off"` for OMP's built-in predictor.
 
 ## Keys & Commands
-- **`Tab` twice** (or single **`Tab`** on an empty composer when the suggestions widget is shown): opens the native `ask` checkbox dialog (`Space` to toggle, `Select all (N)` at top, `Enter` to insert without auto-sending).
-- **`Alt+S`** / **`/pp`**: opens the multi-select picker anytime (`Space` / click / `1–9` toggle, `e` / `✎` inline edit, `c` / `⧉` copy item, `a` select/clear all, `C` copy all, `y` copy selected, `Enter` insert, `Esc` close).
+- **`Tab`** on an empty composer (or when matching a suggested prompt): opens the Prediction UI directly instead of falling through to file completion. If no predictions are cached yet (e.g. OMP's 15 s built-in deadline timed out), it immediately generates predictions on demand with prompt-cache reuse and a configurable timeout (default 45 s). Typing text such as `@file` or `/cmd` preserves OMP's normal `Tab` autocomplete.
+- **`Alt+S`** / **`/pp`**: opens the Prediction UI anytime:
+  - `Space` / click / `1–9` — toggle selection
+  - `⠿` (click to pick up → click any row `↳` to drop), `↑` / `↓` buttons, `Alt+↑/↓` (`Shift+↑/↓` / `K`/`J`), or `m` grab mode — reorder items with smooth layout transitions
+  - `e` / `✎` / double-click — edit a suggestion inline (`Enter` saves & ticks, `Esc` cancels)
+  - `c` / `⧉` — copy a single suggestion; `C` — **Copy all**; `y` — **Copy selected**
+  - `r` / **↻ Refresh** (or **↻ Retry** on timeout/failure) — regenerate predictions in place
+  - `a` — select/clear all; `Enter` — insert in current order; `Esc` — close
 - **`Alt+E`** / **`/pa`**: inserts all current suggestions as a numbered list into the composer.
 - **`Esc`**: dismisses the suggestions widget.
 - **`/pm [native|model|off|test]`**: interactively pick (or set by name) `"native"` (active session model with prompt-cache hits), any fast model, `/pm off` to use OMP's built-in predictions, or `/pm test` to run a live diagnostic check.
@@ -25,7 +31,7 @@ Defaults to `~/.config/omp/composer-prediction-multi.json` (`OMP_PREDICTION_MODE
   "maxTailChars": 6000,
   "maxMsgChars": 1500,
   "maxCompactionSummaryChars": 2500,
-  "requestTimeoutMs": 30000,
+  "requestTimeoutMs": 45000,
   "maxRetries": 1
 }
 ```

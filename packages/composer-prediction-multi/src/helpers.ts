@@ -176,6 +176,7 @@ export function applyTextEdit(line: EditableLine, edit: TextEditLike): EditableL
 }
 
 export interface PickerState {
+	readonly ids: readonly string[];
 	readonly original: readonly string[];
 	readonly items: readonly string[];
 	readonly selected: readonly boolean[];
@@ -184,10 +185,32 @@ export interface PickerState {
 
 export function createPickerState(choices: readonly string[]): PickerState {
 	return {
+		ids: choices.map((_, idx) => `item-${idx}`),
 		original: [...choices],
 		items: [...choices],
 		selected: choices.map(() => false),
 		cursor: 0,
+	};
+}
+
+function moveEntry<T>(arr: readonly T[], from: number, to: number): T[] {
+	const next = [...arr];
+	const [moved] = next.splice(from, 1);
+	next.splice(to, 0, moved!);
+	return next;
+}
+
+export function movePickerItem(state: PickerState, fromIndex: number, toIndex: number): PickerState {
+	const len = state.items.length;
+	if (fromIndex < 0 || fromIndex >= len || toIndex < 0 || toIndex >= len || fromIndex === toIndex) {
+		return state;
+	}
+	return {
+		ids: moveEntry(state.ids, fromIndex, toIndex),
+		original: moveEntry(state.original, fromIndex, toIndex),
+		items: moveEntry(state.items, fromIndex, toIndex),
+		selected: moveEntry(state.selected, fromIndex, toIndex),
+		cursor: toIndex,
 	};
 }
 

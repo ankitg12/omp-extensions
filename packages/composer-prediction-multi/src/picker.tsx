@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { Show, signal, type KeyEvent, type UiNode } from "@oh-my-pi/pi-tui";
+import { For, Show, signal, type KeyEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import { copyToClipboard } from "./clipboard";
 import {
 	applyTextEdit,
@@ -9,6 +9,7 @@ import {
 	formatCombinedPrompts,
 	getSelectedPickerItems,
 	isItemEdited,
+	movePickerItem,
 	toggleAllPickerItems,
 	togglePickerIndex,
 	type EditableLine,
@@ -19,20 +20,39 @@ export interface PickerOutcome {
 	readonly allItems: string[];
 }
 
+export interface PickerRefreshResult {
+	readonly choices: readonly string[];
+	readonly sourceModel?: string;
+	readonly error?: string;
+}
+
+export interface PickerOptions {
+	readonly abortSignal?: AbortSignal;
+	readonly sourceModel?: string;
+	readonly onRefresh?: (signal: AbortSignal) => Promise<PickerRefreshResult>;
+}
+
 export async function openPredictionPicker(
 	ctx: ExtensionContext,
 	choices: readonly string[],
-	abortSignal?: AbortSignal,
+	options: PickerOptions = {},
 ): Promise<PickerOutcome | undefined> {
 	if (typeof ctx.ui.custom !== "function") return undefined;
+	const { abortSignal, onRefresh } = options;
 
 	return ctx.ui.custom<PickerOutcome | undefined>((ui, _theme, keybindings, done) => {
 		const state = signal(createPickerState(choices));
-		const editingIdx = signal<number | undefined>(undefined);
+		const editingId = signal<string | undefined>(undefined);
+		const grabbedId = signal<string | undefined>(undefined);
 		const editLine = signal<EditableLine>({ text: "", cursor: 0 });
 		const notice = signal<string>("");
+		const loading = signal(false);
+		const errorMsg = signal<string>("");
+		const sourceModel = signal<string>(options.sourceModel ?? "");
 		let rootNode: UiNode | null = null;
 		let noticeTimer: NodeJS.Timeout | undefined;
+		let refreshAbort: AbortController | undefined;
+		let closed = false;
 
 		const showNotice = (msg: string, level: "info" | "warning" = "info") => {
 			notice.set(msg);
@@ -42,9 +62,46 @@ export async function openPredictionPicker(
 		};
 
 		const cleanup = () => {
+			closed = true;
 			clearTimeout(noticeTimer);
+			refreshAbort?.abort();
+			refreshAbort = undefined;
 			if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
 		};
+
+		const runRefresh = async () => {
+			if (!onRefresh || loading() || closed) return;
+			editingId.set(undefined);
+			grabbedId.set(undefined);
+			refreshAbort?.abort();
+			const controller = new AbortController();
+			refreshAbort = controller;
+			loading.set(true);
+			errorMsg.set("");
+			try {
+				const res = await onRefresh(controller.signal);
+				if (closed || controller.signal.aborted) return;
+				if (res.sourceModel) sourceModel.set(res.sourceModel);
+				if (res.choices.length > 0) {
+					state.set(createPickerState(res.choices));
+					showNotice(`Loaded ${res.choices.length} suggestion${res.choices.length === 1 ? "" : "s"}`);
+					focusRoot();
+				} else {
+					errorMsg.set(res.error || "No suggestions returned — press r to retry.");
+				}
+			} catch (err) {
+				if (closed || controller.signal.aborted) return;
+				const msg = err instanceof Error ? err.message : String(err);
+				errorMsg.set(msg || "Prediction request failed — press r to retry.");
+			} finally {
+				if (refreshAbort === controller) refreshAbort = undefined;
+				loading.set(false);
+			}
+		};
+
+		if (choices.length === 0 && onRefresh) {
+			void runRefresh();
+		}
 
 		const finish = (outcome: PickerOutcome | undefined) => {
 			cleanup();
@@ -64,26 +121,52 @@ export async function openPredictionPicker(
 			if (rootNode && typeof ui?.focus === "function") ui.focus(rootNode);
 		};
 
+		const indexOfId = (id: string): number => state().ids.indexOf(id);
+
+		const moveByDelta = (fromIdx: number, delta: number) => {
+			const s = state();
+			const toIdx = fromIdx + delta;
+			if (toIdx < 0 || toIdx >= s.items.length) return;
+			state.set(movePickerItem(s, fromIdx, toIdx));
+		};
+
 		const startEdit = (idx: number) => {
 			const s = state();
-			if (idx < 0 || idx >= s.items.length) return;
+			const id = s.ids[idx];
+			if (!id) return;
+			grabbedId.set(undefined);
 			const current = s.items[idx] ?? "";
 			state.set({ ...s, cursor: idx });
 			editLine.set({ text: current, cursor: current.length });
-			editingIdx.set(idx);
+			editingId.set(id);
 		};
 
-		const saveEdit = (idx: number) => {
-			const updated = commitPickerEdit(state(), idx, editLine().text);
-			state.set(updated);
-			editingIdx.set(undefined);
+		const saveEdit = (id: string) => {
+			const idx = indexOfId(id);
+			if (idx >= 0) {
+				state.set(commitPickerEdit(state(), idx, editLine().text));
+				showNotice(`Updated suggestion #${idx + 1}`);
+			}
+			editingId.set(undefined);
 			focusRoot();
-			showNotice(`Updated suggestion #${idx + 1}`);
 		};
 
 		const cancelEdit = () => {
-			editingIdx.set(undefined);
+			editingId.set(undefined);
 			focusRoot();
+		};
+
+		const placeGrabbedAt = (targetIdx: number) => {
+			const gId = grabbedId();
+			if (!gId) return;
+			const s = state();
+			const fromIdx = s.ids.indexOf(gId);
+			grabbedId.set(undefined);
+			if (fromIdx < 0 || targetIdx < 0 || targetIdx >= s.items.length) return;
+			if (fromIdx !== targetIdx) {
+				state.set(movePickerItem(s, fromIdx, targetIdx));
+				showNotice(`Moved suggestion to #${targetIdx + 1}`);
+			}
 		};
 
 		const copyItems = (items: readonly string[], label: string) => {
@@ -130,44 +213,129 @@ export async function openPredictionPicker(
 				copyItems(picked, picked.length === 1 ? "1 suggestion" : `${picked.length} suggestions`);
 				return;
 			}
+			if (act === "refresh") {
+				void runRefresh();
+				return;
+			}
 			if (act === "cancel-edit") {
 				cancelEdit();
 				return;
 			}
 			if (act.startsWith("toggle:")) {
-				const idx = Number.parseInt(act.slice("toggle:".length), 10);
-				if (Number.isInteger(idx)) state.set(togglePickerIndex(state(), idx));
+				const idx = indexOfId(act.slice("toggle:".length));
+				if (idx >= 0) state.set(togglePickerIndex(state(), idx));
+				return;
+			}
+			if (act.startsWith("row-click:")) {
+				const id = act.slice("row-click:".length);
+				const idx = indexOfId(id);
+				if (idx < 0) return;
+				if (grabbedId() !== undefined) {
+					placeGrabbedAt(idx);
+				} else {
+					state.set(togglePickerIndex(state(), idx));
+				}
+				return;
+			}
+			if (act.startsWith("grab:")) {
+				const id = act.slice("grab:".length);
+				const idx = indexOfId(id);
+				if (idx < 0) return;
+				const current = grabbedId();
+				if (current === undefined) {
+					grabbedId.set(id);
+					state.set({ ...state(), cursor: idx });
+					showNotice("Click any row (↳) or press ↑/↓ to move · Enter/Esc drops");
+				} else if (current === id) {
+					grabbedId.set(undefined);
+				} else {
+					placeGrabbedAt(idx);
+				}
+				return;
+			}
+			if (act.startsWith("move-up:")) {
+				const idx = indexOfId(act.slice("move-up:".length));
+				if (idx > 0) moveByDelta(idx, -1);
+				return;
+			}
+			if (act.startsWith("move-down:")) {
+				const idx = indexOfId(act.slice("move-down:".length));
+				if (idx >= 0) moveByDelta(idx, 1);
 				return;
 			}
 			if (act.startsWith("edit:")) {
-				const idx = Number.parseInt(act.slice("edit:".length), 10);
-				if (Number.isInteger(idx)) startEdit(idx);
+				const idx = indexOfId(act.slice("edit:".length));
+				if (idx >= 0) startEdit(idx);
 				return;
 			}
 			if (act.startsWith("save-edit:")) {
-				const idx = Number.parseInt(act.slice("save-edit:".length), 10);
-				if (Number.isInteger(idx)) saveEdit(idx);
+				saveEdit(act.slice("save-edit:".length));
 				return;
 			}
 			if (act.startsWith("copy:")) {
-				const idx = Number.parseInt(act.slice("copy:".length), 10);
+				const idx = indexOfId(act.slice("copy:".length));
 				const item = state().items[idx];
 				if (item) copyItems([item], `suggestion #${idx + 1}`);
 			}
 		};
 
 		const handleKey = (key: KeyEvent): boolean => {
-			if (editingIdx() !== undefined) return false;
+			if (editingId() !== undefined) return false;
 			if (key.kind === "release") return false;
 
 			const s = state();
 			const count = s.items.length;
+			const activeGrab = grabbedId();
+			if (activeGrab !== undefined) {
+				const gIdx = s.ids.indexOf(activeGrab);
+				if (key.id === "up" || key.id === "k") {
+					if (gIdx > 0) moveByDelta(gIdx, -1);
+					return true;
+				}
+				if (key.id === "down" || key.id === "j") {
+					if (gIdx >= 0 && gIdx < count - 1) moveByDelta(gIdx, 1);
+					return true;
+				}
+				if (key.id === "enter" || key.id === "space" || key.id === "escape" || key.id === "m") {
+					grabbedId.set(undefined);
+					if (gIdx >= 0) showNotice(`Placed at #${gIdx + 1}`);
+					return true;
+				}
+			}
+
 			if (key.id === "escape" || keybindings.matches(key, "app.interrupt")) {
 				finish(undefined);
 				return true;
 			}
+			if (key.id === "r" && onRefresh) {
+				void runRefresh();
+				return true;
+			}
+			if (count === 0) {
+				if (key.id === "enter" && onRefresh && !loading()) {
+					void runRefresh();
+					return true;
+				}
+				return false;
+			}
 			if (key.id === "enter") {
 				submit();
+				return true;
+			}
+			if (key.id === "alt+up" || key.id === "shift+up" || key.id === "shift+k" || key.text === "K") {
+				moveByDelta(s.cursor, -1);
+				return true;
+			}
+			if (key.id === "alt+down" || key.id === "shift+down" || key.id === "shift+j" || key.text === "J") {
+				moveByDelta(s.cursor, 1);
+				return true;
+			}
+			if (key.id === "m") {
+				const id = s.ids[s.cursor];
+				if (id && count > 1) {
+					grabbedId.set(id);
+					showNotice("Press ↑/↓ or click a row (↳) to place · Enter/Esc drops");
+				}
 				return true;
 			}
 			if (key.id === "up" || key.id === "k") {
@@ -230,131 +398,230 @@ export async function openPredictionPicker(
 					<spacer grow={1} />
 					<text
 						key="hint"
-						spans={() =>
-							notice()
-								? [{ s: "success", t: notice() }]
-								: [{ s: "muted", t: "Space toggle · e edit · c copy · a all · C copy all · Enter insert · Esc close" }]
-						}
+						spans={() => {
+							if (loading()) {
+								return [{ s: "accent", t: "Generating predictions… · Esc to cancel" }];
+							}
+							if (grabbedId() !== undefined) {
+								return [{ s: "accent", t: "Moving item — click any row (↳) or ↑/↓ to place · Enter/Esc drops" }];
+							}
+							if (notice()) {
+								return [{ s: "success", t: notice() }];
+							}
+							const modelTag = sourceModel() ? ` · ${sourceModel()}` : "";
+							return [
+								{
+									s: "muted",
+									t: `Space toggle · ⠿/Alt+↑↓ reorder · e edit · c copy · r refresh${modelTag}`,
+								},
+							];
+						}}
 					/>
 				</row>
 
-				<col key="items" gap="xs">
-					{choices.map((_, idx) => (
-						<Show
-							key={`item-slot-${idx}`}
-							when={() => editingIdx() === idx}
-							fallback={
-								<row key={`row-${idx}`} align="center" gap="xs">
-									<button
-										key={`chk-${idx}`}
-										role="omp.ask.pill"
-										size="sm"
-										on={() => (state().selected[idx] ? true : undefined)}
-										icon={() => (state().selected[idx] ? "check" : undefined)}
-										text={() => (state().selected[idx] ? "" : `${idx + 1}`)}
-										aria={`Toggle suggestion ${idx + 1}`}
-										actions={{ click: `toggle:${idx}` }}
-										title="Toggle selection (Space)"
-									/>
-									<text
-										key={`txt-${idx}`}
+				<Show
+					when={() => state().items.length > 0}
+					fallback={
+						<row key="empty-state" align="center" gap="sm" pad="sm">
+							<text
+								key="empty-text"
+								grow={1}
+								wrap="word"
+								spans={() =>
+									loading()
+										? [
+												{ s: "accent", t: "⏳ Generating next-prompt predictions… " },
+												{ s: "muted", t: "(prompt-cache reuse enabled)" },
+											]
+										: [
+												{
+													s: errorMsg() ? "warning" : "muted",
+													t: errorMsg() || "No predictions available for this turn.",
+												},
+											]
+								}
+							/>
+							{onRefresh ? (
+								<button
+									key="retry-empty"
+									role="omp.btn"
+									size="sm"
+									on={true}
+									disabled={() => (loading() ? "Generating…" : false)}
+									text={() => (loading() ? "Generating…" : "↻ Retry")}
+									actions={{ click: "refresh" }}
+									title="Generate or retry predictions (r)"
+								/>
+							) : null}
+						</row>
+					}
+				>
+				<col key="items" gap="xs" transition="layout">
+					<For each={() => state().ids}>
+						{(id, idx) => (
+							<Show
+								when={() => editingId() === id}
+								fallback={
+									<row key={`row-${id}`} motionKey={id} align="center" gap="xs">
+										<button
+											key={`grab-${id}`}
+											role="omp.btn"
+											variant="quiet"
+											size="sm"
+											on={() => (grabbedId() === id ? true : undefined)}
+											text={() => {
+												const g = grabbedId();
+												if (g === id) return "⠿";
+												return g !== undefined ? "↳" : "⠿";
+											}}
+											aria={() => (grabbedId() === undefined ? `Pick up suggestion ${idx() + 1} to reorder` : `Drop here at #${idx() + 1}`)}
+											actions={{ click: `grab:${id}` }}
+											title={() =>
+												grabbedId() === id
+													? "Drop in place (Enter/Esc)"
+													: grabbedId() !== undefined
+														? "Drop grabbed suggestion here"
+														: "Pick up to move (m), then click target row"
+											}
+										/>
+										<button
+											key={`chk-${id}`}
+											role="omp.ask.pill"
+											size="sm"
+											on={() => (state().selected[idx()] ? true : undefined)}
+											icon={() => (state().selected[idx()] ? "check" : undefined)}
+											text={() => (state().selected[idx()] ? "" : `${idx() + 1}`)}
+											aria={() => `Toggle suggestion ${idx() + 1}`}
+											actions={{ click: `toggle:${id}` }}
+											title="Toggle selection (Space)"
+										/>
+										<text
+											key={`txt-${id}`}
+											grow={1}
+											wrap="word"
+											actions={{ click: `row-click:${id}`, dblclick: `edit:${id}` }}
+											spans={() => {
+												const s = state();
+												const i = idx();
+												const active = s.cursor === i;
+												const picked = s.selected[i];
+												const edited = isItemEdited(s, i);
+												const grabbed = grabbedId() === id;
+												const out: Array<{ t: string; s?: string }> = [];
+												if (grabbed) out.push({ t: "↕ ", s: "accent" });
+												else if (active) out.push({ t: "› ", s: "accent" });
+												out.push({
+													t: s.items[i] ?? "",
+													s: grabbed ? "accent" : picked ? "bold" : active ? "accent" : undefined,
+												});
+												if (edited) out.push({ t: " (edited)", s: "muted" });
+												return out;
+											}}
+										/>
+										<button
+											key={`up-${id}`}
+											role="omp.btn"
+											variant="quiet"
+											size="sm"
+											text="↑"
+											disabled={() => (idx() === 0 ? "Already first" : false)}
+											aria={() => `Move suggestion ${idx() + 1} up`}
+											actions={{ click: `move-up:${id}` }}
+											title="Move up (Alt+↑ / K)"
+										/>
+										<button
+											key={`down-${id}`}
+											role="omp.btn"
+											variant="quiet"
+											size="sm"
+											text="↓"
+											disabled={() => (idx() >= state().items.length - 1 ? "Already last" : false)}
+											aria={() => `Move suggestion ${idx() + 1} down`}
+											actions={{ click: `move-down:${id}` }}
+											title="Move down (Alt+↓ / J)"
+										/>
+										<button
+											key={`edit-btn-${id}`}
+											role="omp.btn"
+											size="sm"
+											icon="pen"
+											text=""
+											aria={() => `Edit suggestion ${idx() + 1}`}
+											actions={{ click: `edit:${id}` }}
+											title="Edit suggestion (e or double-click)"
+										/>
+										<button
+											key={`copy-btn-${id}`}
+											role="omp.btn"
+											size="sm"
+											icon="clipboard"
+											text=""
+											aria={() => `Copy suggestion ${idx() + 1}`}
+											actions={{ click: `copy:${id}` }}
+											title="Copy suggestion (c)"
+										/>
+									</row>
+								}
+							>
+								<row key={`edit-row-${id}`} motionKey={id} align="center" gap="xs">
+									<input
+										key={`edit-input-${id}`}
+										prompt={() => `${idx() + 1}. `}
+										sendable={false}
 										grow={1}
-										wrap="word"
-										actions={{ click: `toggle:${idx}` }}
-										spans={() => {
-											const s = state();
-											const active = s.cursor === idx;
-											const picked = s.selected[idx];
-											const edited = isItemEdited(s, idx);
-											const out: Array<{ t: string; s?: string }> = [];
-											if (active) out.push({ t: "› ", s: "accent" });
-											out.push({
-												t: s.items[idx] ?? "",
-												s: picked ? "bold" : active ? "accent" : undefined,
-											});
-											if (edited) out.push({ t: " (edited)", s: "muted" });
-											return out;
+										text={() => editLine().text}
+										cursor={() => editLine().cursor}
+										ref={node => {
+											if (typeof ui?.focus === "function") ui.focus(node);
+										}}
+										onEdit={edit => {
+											const next = applyTextEdit(editLine(), edit);
+											if (next) editLine.set(next);
+										}}
+										onKey={key => {
+											if (key.id === "enter") {
+												saveEdit(id);
+												return true;
+											}
+											if (key.id === "escape") {
+												cancelEdit();
+												return true;
+											}
+											return false;
 										}}
 									/>
 									<button
-										key={`edit-btn-${idx}`}
+										key={`save-${id}`}
 										role="omp.btn"
 										size="sm"
-										icon="pen"
-										text=""
-										aria={`Edit suggestion ${idx + 1}`}
-										actions={{ click: `edit:${idx}` }}
-										title="Edit suggestion (e)"
+										icon="check"
+										text="Save"
+										actions={{ click: `save-edit:${id}` }}
+										title="Save edit (Enter)"
 									/>
 									<button
-										key={`copy-btn-${idx}`}
+										key={`cancel-edit-${id}`}
 										role="omp.btn"
 										size="sm"
-										icon="clipboard"
+										icon="x"
 										text=""
-										aria={`Copy suggestion ${idx + 1}`}
-										actions={{ click: `copy:${idx}` }}
-										title="Copy suggestion (c)"
+										aria="Cancel edit"
+										actions={{ click: "cancel-edit" }}
+										title="Cancel edit (Esc)"
 									/>
 								</row>
-							}
-						>
-							<row key={`edit-row-${idx}`} align="center" gap="xs">
-								<input
-									key={`edit-input-${idx}`}
-									prompt={`${idx + 1}. `}
-									sendable={false}
-									grow={1}
-									text={() => editLine().text}
-									cursor={() => editLine().cursor}
-									ref={node => {
-										if (typeof ui?.focus === "function") ui.focus(node);
-									}}
-									onEdit={edit => {
-										const next = applyTextEdit(editLine(), edit);
-										if (next) editLine.set(next);
-									}}
-									onKey={key => {
-										if (key.id === "enter") {
-											saveEdit(idx);
-											return true;
-										}
-										if (key.id === "escape") {
-											cancelEdit();
-											return true;
-										}
-										return false;
-									}}
-								/>
-								<button
-									key={`save-${idx}`}
-									role="omp.btn"
-									size="sm"
-									icon="check"
-									text="Save"
-									actions={{ click: `save-edit:${idx}` }}
-									title="Save edit (Enter)"
-								/>
-								<button
-									key={`cancel-edit-${idx}`}
-									role="omp.btn"
-									size="sm"
-									icon="x"
-									text=""
-									aria="Cancel edit"
-									actions={{ click: "cancel-edit" }}
-									title="Cancel edit (Esc)"
-								/>
-							</row>
-						</Show>
-					))}
+							</Show>
+						)}
+					</For>
 				</col>
+				</Show>
 
 				<row key="actions" role="omp.actions" align="center" gap="xs" wrap>
 					<button
 						key="toggle-all"
 						role="omp.btn"
 						size="sm"
+						disabled={() => (state().items.length === 0 ? "No predictions" : false)}
 						text={() => {
 							const s = state();
 							const all = s.selected.length > 0 && s.selected.every(Boolean);
@@ -368,6 +635,7 @@ export async function openPredictionPicker(
 						role="omp.btn"
 						size="sm"
 						icon="clipboard"
+						disabled={() => (state().items.length === 0 ? "No predictions" : false)}
 						text="Copy all"
 						actions={{ click: "copy-all" }}
 						title="Copy all suggestions to clipboard (C)"
@@ -377,6 +645,7 @@ export async function openPredictionPicker(
 						role="omp.btn"
 						size="sm"
 						icon="clipboard"
+						disabled={() => (state().items.length === 0 ? "No predictions" : false)}
 						text={() => {
 							const count = state().selected.filter(Boolean).length;
 							return count > 0 ? `Copy selected (${count})` : "Copy focused";
@@ -384,6 +653,17 @@ export async function openPredictionPicker(
 						actions={{ click: "copy-selected" }}
 						title="Copy selected suggestions (or focused row) to clipboard (y)"
 					/>
+					{onRefresh ? (
+						<button
+							key="refresh-btn"
+							role="omp.btn"
+							size="sm"
+							disabled={() => (loading() ? "Refreshing…" : false)}
+							text={() => (loading() ? "Refreshing…" : "↻ Refresh")}
+							actions={{ click: "refresh" }}
+							title="Regenerate predictions (r)"
+						/>
+					) : null}
 					<spacer grow={1} />
 					<button
 						key="cancel"
@@ -399,6 +679,7 @@ export async function openPredictionPicker(
 						size="sm"
 						icon="check"
 						on={true}
+						disabled={() => (state().items.length === 0 ? "No predictions" : false)}
 						text={() => {
 							const count = state().selected.filter(Boolean).length;
 							return count > 0 ? `Insert (${count})` : "Insert";

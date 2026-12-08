@@ -12,6 +12,7 @@ import {
 	getSelectedPickerItems,
 	isItemEdited,
 	mergeIntoComposer,
+	movePickerItem,
 	parsePredictionChoices,
 	renderSuggestionsWidget,
 	resolvePickedPredictions,
@@ -374,21 +375,31 @@ describe("composerPredictionMulti askDialog & session resume flow", () => {
 		expect(widgetLines).toBeUndefined();
 		expect(editorText).toBe("1. task one\n2. task two\n3. task three");
 
-		// Live turn (widget hidden): 1st Tab passes through, 2nd Tab intercepts
+		// Empty composer Tab ALWAYS intercepts (never falls through to file menu), even when widget is hidden
 		editorText = "";
-		expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(false);
-		editorText = "task one";
 		expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(true);
 		await Promise.resolve();
 		await Promise.resolve();
 		expect(askCalls).toBe(2);
 		expect(editorText).toBe("1. task one\n2. task three");
 
+		// Non-empty non-matching user text lets OMP's normal Tab autocomplete (@file / /cmd) pass through
+		editorText = "@src/";
+		expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(false);
+
+		// Matching draft still opens picker on Tab
+		editorText = "task one";
+		expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(true);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(askCalls).toBe(3);
+		expect(editorText).toBe("1. task one\n2. task three");
+
 		// Alt+S and Alt+E work directly
 		expect(keyHandler?.({ id: PICK_KEY, kind: "press" })).toBe(true);
 		await Promise.resolve();
 		await Promise.resolve();
-		expect(askCalls).toBe(3);
+		expect(askCalls).toBe(4);
 
 		editorText = "";
 		expect(keyHandler?.({ id: ALL_KEY, kind: "press" })).toBe(true);
@@ -634,5 +645,98 @@ describe("picker state & inline edit helpers", () => {
 
 		s = toggleAllPickerItems(s);
 		expect(s.selected).toEqual([false, false, false]);
+	});
+
+	test("movePickerItem reorders items, ids, selection, originals, and cursor in lockstep", () => {
+		let s = createPickerState(["Alpha", "Beta", "Gamma"]);
+		s = togglePickerIndex(s, 0); // select Alpha
+		s = commitPickerEdit(s, 2, "Gamma edited"); // edit + select Gamma
+
+		// Move Gamma edited (index 2) to top (index 0)
+		s = movePickerItem(s, 2, 0);
+		expect(s.items).toEqual(["Gamma edited", "Alpha", "Beta"]);
+		expect(s.ids).toEqual(["item-2", "item-0", "item-1"]);
+		expect(s.selected).toEqual([true, true, false]);
+		expect(s.cursor).toBe(0);
+		expect(isItemEdited(s, 0)).toBe(true);
+		expect(isItemEdited(s, 1)).toBe(false);
+		expect(getSelectedPickerItems(s)).toEqual(["Gamma edited", "Alpha"]);
+		expect(formatCombinedPrompts(getSelectedPickerItems(s))).toBe("1. Gamma edited\n2. Alpha");
+
+		// Out-of-bounds or no-op moves leave state untouched
+		expect(movePickerItem(s, 0, 0)).toBe(s);
+		expect(movePickerItem(s, -1, 1)).toBe(s);
+		expect(movePickerItem(s, 0, 99)).toBe(s);
+	});
+
+	test("Tab on empty composer with zero cached predictions intercepts and triggers on-demand native prediction", async () => {
+		const prevModel = process.env.OMP_PREDICTION_MODEL;
+		delete process.env.OMP_PREDICTION_MODEL;
+		try {
+			const events = new Map<string, (event: unknown, ctx: unknown) => void>();
+			let keyHandler: ((key: { id: string; kind?: string }) => boolean) | undefined;
+			let ephemeralCalls = 0;
+			const appended: Array<{ type: string; data: { choices?: string[] } }> = [];
+			const notifications: string[] = [];
+			const { promise: appendedReady, resolve: onAppended } = Promise.withResolvers<void>();
+			const pi = {
+				setLabel: () => {},
+				on: (name: string, fn: (event: unknown, ctx: unknown) => void) => events.set(name, fn),
+				registerCommand: () => {},
+				registerShortcut: () => {},
+				appendEntry: (type: string, data: { choices?: string[] }) => {
+					appended.push({ type, data });
+					onAppended();
+				},
+			};
+			const entries: SessionEntryLike[] = [
+				{ type: "message", message: { role: "user", content: "Check the build" } },
+				{ type: "message", message: { role: "assistant", content: "Build passed." } },
+			];
+			const ctx = {
+				hasUI: true,
+				isIdle: () => true,
+				sessionManager: { getEntries: () => entries },
+				modelRegistry: {},
+				runEphemeralTurn: async () => {
+					ephemeralCalls += 1;
+					return {
+						replyText: "1. Run tests\n2. Push branch\n3. Write release notes",
+						assistantMessage: { model: "session-model" },
+					};
+				},
+				ui: {
+					getEditorText: () => "",
+					setEditorText: () => {},
+					setWidget: () => {},
+					setStatus: () => {},
+					notify: (msg: string) => notifications.push(msg),
+					composer: {
+						addKeyHandler: (fn: (key: { id: string; kind?: string }) => boolean) => {
+							keyHandler = fn;
+							return () => {};
+						},
+					},
+				},
+			};
+
+			composerPredictionMulti(pi as never);
+			events.get("session_start")?.({}, ctx);
+
+			// Pressing Tab on empty composer with no cached predictions consumes Tab and fetches via runEphemeralTurn
+			expect(keyHandler?.({ id: "tab", kind: "press" })).toBe(true);
+			await appendedReady;
+			expect(ephemeralCalls).toBe(1);
+			expect(appended.length).toBe(1);
+			expect(appended[0]?.type).toBe(CUSTOM_ENTRY_TYPE);
+			expect(appended[0]?.data.choices).toEqual([
+				"Run tests",
+				"Push branch",
+				"Write release notes",
+			]);
+		} finally {
+			if (prevModel === undefined) delete process.env.OMP_PREDICTION_MODEL;
+			else process.env.OMP_PREDICTION_MODEL = prevModel;
+		}
 	});
 });

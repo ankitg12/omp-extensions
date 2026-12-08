@@ -160,14 +160,70 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		ctx.ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
 	};
 
+	const requestPredictionsNow = async (
+		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry"> & {
+			isIdle?: () => boolean;
+			runEphemeralTurn?: EphemeralTurnRunner;
+		},
+		signal?: AbortSignal,
+	): Promise<{ choices: readonly string[]; sourceModel?: string; error?: string }> => {
+		if (typeof ctx.isIdle === "function" && !ctx.isIdle()) {
+			return { choices: [], error: "Agent is still working — press r once the turn finishes." };
+		}
+		const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
+		const modelSpec = getConfiguredModelSpec();
+		const useNative = !modelSpec || isNativeModelSpec(modelSpec);
+		if (useNative && typeof ctx.runEphemeralTurn !== "function") {
+			return { choices: [], error: "No prediction runner available for this session." };
+		}
+
+		cancelPendingPrediction();
+		setStatusPill(ctx, "💡 predicting…");
+		const onRetry = () => {
+			if (!signal?.aborted) setStatusPill(ctx, "💡 retrying…");
+		};
+		try {
+			const result = useNative
+				? await fetchNativePredictions(ctx.runEphemeralTurn as EphemeralTurnRunner, entries, signal, onRetry)
+				: await fetchFastPredictions(
+						ctx.modelRegistry as unknown as ModelRegistryLike,
+						modelSpec,
+						entries,
+						signal,
+						onRetry,
+					);
+			if (signal?.aborted) return { choices: [] };
+			if (!result || result.choices.length === 0) {
+				setStatusPill(ctx, undefined);
+				return { choices: [], error: "No suggestions returned — press r to retry." };
+			}
+			lastPredictedAnchor = predictionAnchorKey(entries);
+			pi.appendEntry(CUSTOM_ENTRY_TYPE, { choices: result.choices, model: result.modelLabel });
+			setStatusPill(ctx, `💡 ${result.choices.length} (Alt+S)`);
+			return { choices: result.choices, sourceModel: result.modelLabel };
+		} catch (err) {
+			if (signal?.aborted) return { choices: [] };
+			setStatusPill(ctx, undefined);
+			const msg = err instanceof Error ? err.message : String(err);
+			const isTimeout =
+				err instanceof Error && (err.name === "TimeoutError" || /timed? out|abort/i.test(err.message));
+			return {
+				choices: [],
+				error: isTimeout ? "Prediction timed out — press r to retry." : `Prediction failed: ${msg}`,
+			};
+		}
+	};
+
 	const openCheckboxPicker = async (
 		ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager" | "modelRegistry"> & {
+			isIdle?: () => boolean;
 			runEphemeralTurn?: EphemeralTurnRunner;
 		},
 	): Promise<void> => {
 		if (!ctx.hasUI || pickerOpen) return;
-		const { choices } = getPredictionSet(ctx);
-		if (choices.length === 0) {
+		const { choices, sourceModel } = getPredictionSet(ctx);
+		const hasCustomUi = typeof ctx.ui.custom === "function";
+		if (choices.length === 0 && !hasCustomUi) {
 			const modelSpec = getConfiguredModelSpec();
 			if (modelSpec) {
 				lastPredictedAnchor = undefined;
@@ -175,11 +231,20 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 				triggerFastPrediction(ctx);
 				return;
 			}
+			if (typeof ctx.runEphemeralTurn === "function") {
+				ctx.ui.notify("Generating predictions…", "info");
+				const fresh = await requestPredictionsNow(ctx);
+				if (fresh.choices.length > 0) {
+					showSuggestionsWidget(ctx, fresh.choices, fresh.sourceModel);
+				} else if (fresh.error) {
+					ctx.ui.notify(fresh.error, "warning");
+				}
+				return;
+			}
 			ctx.ui.notify("No composer predictions available for the current turn.", "info");
 			return;
 		}
 		hideWidget(ctx);
-		const hasCustomUi = typeof ctx.ui.custom === "function";
 		if (!hasCustomUi && (choices.length === 1 || !ctx.ui.askDialog)) {
 			ctx.ui.setEditorText(mergeIntoComposer(ctx.ui.getEditorText(), choices, choices));
 			return;
@@ -193,7 +258,11 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 				try {
 					// @oh-my-pi/pi-tui is host-injected inside the omp binary and absent during standalone bun test runs.
 					const { openPredictionPicker } = await import("./picker");
-					const outcome = await openPredictionPicker(ctx, choices, controller.signal);
+					const outcome = await openPredictionPicker(ctx, choices, {
+						abortSignal: controller.signal,
+						sourceModel,
+						onRefresh: signal => requestPredictionsNow(ctx, signal),
+					});
 					if (!outcome || outcome.picked.length === 0) return;
 					ctx.ui.setEditorText(
 						mergeIntoComposer(ctx.ui.getEditorText(), [...choices, ...outcome.allItems], outcome.picked),
@@ -201,11 +270,11 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 					return;
 				} catch (err) {
 					// Fall back to askDialog if host lacks @oh-my-pi/pi-tui JSX runtime.
-					if (!ctx.ui.askDialog) throw err;
+					if (!ctx.ui.askDialog || choices.length === 0) throw err;
 				}
 			}
 
-			if (!ctx.ui.askDialog) return;
+			if (!ctx.ui.askDialog || choices.length === 0) return;
 			const res = await ctx.ui.askDialog(
 				[
 					{
@@ -283,12 +352,16 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 			if (key.id === "tab") {
 				const draft = ctx.ui.getEditorText();
 				const { choices } = getPredictionSet(ctx);
-				if (widgetVisible && draft === "" && choices.length === 1) {
-					hideWidget(ctx);
-					ctx.ui.setEditorText(choices[0]);
+				if (draft.trim() === "") {
+					if (widgetVisible && choices.length === 1 && typeof ctx.ui.custom !== "function") {
+						hideWidget(ctx);
+						ctx.ui.setEditorText(choices[0]);
+						return true;
+					}
+					void openCheckboxPicker(ctx);
 					return true;
 				}
-				if (choices.length >= 2 && (choices.includes(draft) || (widgetVisible && draft === ""))) {
+				if (choices.length >= 2 && choices.includes(draft)) {
 					void openCheckboxPicker(ctx);
 					return true;
 				}
