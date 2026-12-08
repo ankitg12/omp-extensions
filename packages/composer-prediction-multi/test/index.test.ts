@@ -3,15 +3,22 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	applyTextEdit,
+	commitPickerEdit,
+	createPickerState,
 	CUSTOM_ENTRY_TYPE,
 	extractLatestPredictions,
 	formatCombinedPrompts,
+	getSelectedPickerItems,
+	isItemEdited,
 	mergeIntoComposer,
 	parsePredictionChoices,
 	renderSuggestionsWidget,
 	resolvePickedPredictions,
 	type SessionEntryLike,
 	selectAllOptionLabel,
+	toggleAllPickerItems,
+	togglePickerIndex,
 	WIDGET_KEY,
 } from "../src/helpers";
 import composerPredictionMulti, { ALL_KEY, PICK_KEY } from "../src/index";
@@ -587,5 +594,45 @@ describe("native ephemeral-turn prediction mode", () => {
 			if (prevModel === undefined) delete process.env.OMP_PREDICTION_MODEL;
 			else process.env.OMP_PREDICTION_MODEL = prevModel;
 		}
+	});
+});
+
+describe("picker state & inline edit helpers", () => {
+	test("applyTextEdit inserts, replaces, and rejects stale edits", () => {
+		const inserted = applyTextEdit({ text: "Run tests", cursor: 9 }, { from: 9, to: 9, text: " now", cursor: 13, len: 9 });
+		expect(inserted).toEqual({ text: "Run tests now", cursor: 13 });
+
+		const replaced = applyTextEdit({ text: "Run tests now", cursor: 13 }, { from: 4, to: 9, text: "lint", cursor: 8, len: 13 });
+		expect(replaced).toEqual({ text: "Run lint now", cursor: 8 });
+
+		const stale = applyTextEdit({ text: "abc", cursor: 3 }, { from: 0, to: 1, text: "x", cursor: 1, len: 99 });
+		expect(stale).toBeUndefined();
+	});
+
+	test("toggle, select-all, inline edit, and edited-item selection flow", () => {
+		let s = createPickerState(["First suggestion", "Second suggestion", "Third suggestion"]);
+		expect(getSelectedPickerItems(s)).toEqual([]);
+		expect(getSelectedPickerItems(s, true)).toEqual(["First suggestion"]);
+
+		s = togglePickerIndex(s, 1);
+		expect(getSelectedPickerItems(s)).toEqual(["Second suggestion"]);
+
+		s = commitPickerEdit(s, 0, "  First suggestion (updated)  ");
+		expect(isItemEdited(s, 0)).toBe(true);
+		expect(isItemEdited(s, 1)).toBe(false);
+		expect(getSelectedPickerItems(s)).toEqual(["First suggestion (updated)", "Second suggestion"]);
+		expect(formatCombinedPrompts(getSelectedPickerItems(s))).toBe("1. First suggestion (updated)\n2. Second suggestion");
+
+		// Empty edit is ignored
+		const unchanged = commitPickerEdit(s, 0, "   ");
+		expect(unchanged.items[0]).toBe("First suggestion (updated)");
+
+		// Select all toggles all on, then all off
+		s = toggleAllPickerItems(s);
+		expect(s.selected).toEqual([true, true, true]);
+		expect(formatCombinedPrompts(s.items)).toBe("1. First suggestion (updated)\n2. Second suggestion\n3. Third suggestion");
+
+		s = toggleAllPickerItems(s);
+		expect(s.selected).toEqual([false, false, false]);
 	});
 });

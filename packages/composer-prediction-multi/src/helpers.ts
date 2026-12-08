@@ -151,3 +151,76 @@ export function renderSuggestionsWidget(
 	}
 	return lines;
 }
+
+export interface EditableLine {
+	text: string;
+	cursor: number;
+}
+
+export interface TextEditLike {
+	readonly from: number;
+	readonly to: number;
+	readonly text: string;
+	readonly cursor: number;
+	readonly len: number;
+}
+
+/** Apply a pi-tui TextEdit to an EditableLine, rejecting stale edits whose length disagrees. */
+export function applyTextEdit(line: EditableLine, edit: TextEditLike): EditableLine | undefined {
+	if (edit.len !== line.text.length) return undefined;
+	const from = Math.max(0, Math.min(edit.from, line.text.length));
+	const to = Math.max(from, Math.min(edit.to, line.text.length));
+	const nextText = line.text.slice(0, from) + edit.text + line.text.slice(to);
+	const nextCursor = Math.max(0, Math.min(edit.cursor, nextText.length));
+	return { text: nextText, cursor: nextCursor };
+}
+
+export interface PickerState {
+	readonly original: readonly string[];
+	readonly items: readonly string[];
+	readonly selected: readonly boolean[];
+	readonly cursor: number;
+}
+
+export function createPickerState(choices: readonly string[]): PickerState {
+	return {
+		original: [...choices],
+		items: [...choices],
+		selected: choices.map(() => false),
+		cursor: 0,
+	};
+}
+
+export function togglePickerIndex(state: PickerState, index: number): PickerState {
+	if (index < 0 || index >= state.items.length) return state;
+	const selected = [...state.selected];
+	selected[index] = !selected[index];
+	return { ...state, selected, cursor: index };
+}
+
+export function toggleAllPickerItems(state: PickerState): PickerState {
+	const allSelected = state.selected.length > 0 && state.selected.every(Boolean);
+	return { ...state, selected: state.selected.map(() => !allSelected) };
+}
+
+export function commitPickerEdit(state: PickerState, index: number, nextText: string): PickerState {
+	if (index < 0 || index >= state.items.length) return state;
+	const trimmed = nextText.trim();
+	if (!trimmed) return state;
+	const items = [...state.items];
+	items[index] = trimmed;
+	const selected = [...state.selected];
+	selected[index] = true;
+	return { ...state, items, selected, cursor: index };
+}
+
+export function getSelectedPickerItems(state: PickerState, fallbackToCursor = false): string[] {
+	const picked = state.items.filter((_, idx) => state.selected[idx]);
+	if (picked.length > 0) return picked;
+	if (fallbackToCursor && state.items[state.cursor]) return [state.items[state.cursor]!];
+	return [];
+}
+
+export function isItemEdited(state: PickerState, index: number): boolean {
+	return state.items[index] !== state.original[index];
+}

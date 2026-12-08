@@ -179,7 +179,8 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 			return;
 		}
 		hideWidget(ctx);
-		if (choices.length === 1 || !ctx.ui.askDialog) {
+		const hasCustomUi = typeof ctx.ui.custom === "function";
+		if (!hasCustomUi && (choices.length === 1 || !ctx.ui.askDialog)) {
 			ctx.ui.setEditorText(mergeIntoComposer(ctx.ui.getEditorText(), choices, choices));
 			return;
 		}
@@ -188,6 +189,23 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		const controller = new AbortController();
 		pickerAbort = controller;
 		try {
+			if (hasCustomUi) {
+				try {
+					// @oh-my-pi/pi-tui is host-injected inside the omp binary and absent during standalone bun test runs.
+					const { openPredictionPicker } = await import("./picker");
+					const outcome = await openPredictionPicker(ctx, choices, controller.signal);
+					if (!outcome || outcome.picked.length === 0) return;
+					ctx.ui.setEditorText(
+						mergeIntoComposer(ctx.ui.getEditorText(), [...choices, ...outcome.allItems], outcome.picked),
+					);
+					return;
+				} catch (err) {
+					// Fall back to askDialog if host lacks @oh-my-pi/pi-tui JSX runtime.
+					if (!ctx.ui.askDialog) throw err;
+				}
+			}
+
+			if (!ctx.ui.askDialog) return;
 			const res = await ctx.ui.askDialog(
 				[
 					{
