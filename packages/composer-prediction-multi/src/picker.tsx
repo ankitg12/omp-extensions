@@ -18,6 +18,7 @@ import {
 export interface PickerOutcome {
 	readonly picked: string[];
 	readonly allItems: string[];
+	readonly mode?: "insert" | "deep" | "reuse";
 }
 
 export interface PickerRefreshResult {
@@ -29,6 +30,7 @@ export interface PickerRefreshResult {
 export interface PickerOptions {
 	readonly abortSignal?: AbortSignal;
 	readonly sourceModel?: string;
+	readonly showReuse?: boolean;
 	readonly onRefresh?: (signal: AbortSignal) => Promise<PickerRefreshResult>;
 }
 
@@ -38,7 +40,7 @@ export async function openPredictionPicker(
 	options: PickerOptions = {},
 ): Promise<PickerOutcome | undefined> {
 	if (typeof ctx.ui.custom !== "function") return undefined;
-	const { abortSignal, onRefresh } = options;
+	const { abortSignal, onRefresh, showReuse = false } = options;
 
 	return ctx.ui.custom<PickerOutcome | undefined>((ui, _theme, keybindings, done) => {
 		const state = signal(createPickerState(choices));
@@ -179,14 +181,19 @@ export async function openPredictionPicker(
 			}
 		};
 
-		const submit = () => {
+		const submit = (mode: "insert" | "deep" = "insert") => {
 			const s = state();
 			const picked = getSelectedPickerItems(s, true);
 			if (picked.length === 0) {
 				finish(undefined);
 				return;
 			}
-			finish({ picked, allItems: [...s.items] });
+			finish({ picked, allItems: [...s.items], mode });
+		};
+
+		const submitReuse = () => {
+			const s = state();
+			finish({ picked: ["/reuse"], allItems: [...s.items], mode: "reuse" });
 		};
 
 		const handleAction = (act: string) => {
@@ -195,7 +202,15 @@ export async function openPredictionPicker(
 				return;
 			}
 			if (act === "insert") {
-				submit();
+				submit("insert");
+				return;
+			}
+			if (act === "insert-deep") {
+				submit("deep");
+				return;
+			}
+			if (act === "insert-reuse") {
+				submitReuse();
 				return;
 			}
 			if (act === "toggle-all") {
@@ -358,6 +373,14 @@ export async function openPredictionPicker(
 				startEdit(s.cursor);
 				return true;
 			}
+			if (key.id === "d") {
+				submit("deep");
+				return true;
+			}
+			if (key.id === "u" && showReuse) {
+				submitReuse();
+				return true;
+			}
 			if (key.id === "c") {
 				const item = s.items[s.cursor];
 				if (item) copyItems([item], `suggestion #${s.cursor + 1}`);
@@ -412,7 +435,7 @@ export async function openPredictionPicker(
 							return [
 								{
 									s: "muted",
-									t: `Space toggle · ⠿/Alt+↑↓ reorder · e edit · c copy · r refresh${modelTag}`,
+									t: `Space toggle · ⠿/Alt+↑↓ reorder · e edit · c copy · r refresh · d /deep${showReuse ? " · u /reuse" : ""}${modelTag}`,
 								},
 							];
 						}}
@@ -430,15 +453,15 @@ export async function openPredictionPicker(
 								spans={() =>
 									loading()
 										? [
-												{ s: "accent", t: "⏳ Generating next-prompt predictions… " },
-												{ s: "muted", t: "(prompt-cache reuse enabled)" },
-											]
+											{ s: "accent", t: "⏳ Generating next-prompt predictions… " },
+											{ s: "muted", t: "(prompt-cache reuse enabled)" },
+										]
 										: [
-												{
-													s: errorMsg() ? "warning" : "muted",
-													t: errorMsg() || "No predictions available for this turn.",
-												},
-											]
+											{
+												s: errorMsg() ? "warning" : "muted",
+												t: errorMsg() || "No predictions available for this turn.",
+											},
+										]
 								}
 							/>
 							{onRefresh ? (
@@ -456,164 +479,164 @@ export async function openPredictionPicker(
 						</row>
 					}
 				>
-				<col key="items" gap="xs" transition="layout">
-					<For each={() => state().ids}>
-						{(id, idx) => (
-							<Show
-								when={() => editingId() === id}
-								fallback={
-									<row key={`row-${id}`} motionKey={id} align="center" gap="xs">
-										<button
-											key={`grab-${id}`}
-											role="omp.btn"
-											variant="quiet"
-											size="sm"
-											on={() => (grabbedId() === id ? true : undefined)}
-											text={() => {
-												const g = grabbedId();
-												if (g === id) return "⠿";
-												return g !== undefined ? "↳" : "⠿";
-											}}
-											aria={() => (grabbedId() === undefined ? `Pick up suggestion ${idx() + 1} to reorder` : `Drop here at #${idx() + 1}`)}
-											actions={{ click: `grab:${id}` }}
-											title={() =>
-												grabbedId() === id
-													? "Drop in place (Enter/Esc)"
-													: grabbedId() !== undefined
-														? "Drop grabbed suggestion here"
-														: "Pick up to move (m), then click target row"
-											}
-										/>
-										<button
-											key={`chk-${id}`}
-											role="omp.ask.pill"
-											size="sm"
-											on={() => (state().selected[idx()] ? true : undefined)}
-											icon={() => (state().selected[idx()] ? "check" : undefined)}
-											text={() => (state().selected[idx()] ? "" : `${idx() + 1}`)}
-											aria={() => `Toggle suggestion ${idx() + 1}`}
-											actions={{ click: `toggle:${id}` }}
-											title="Toggle selection (Space)"
-										/>
-										<text
-											key={`txt-${id}`}
+					<col key="items" gap="xs" transition="layout">
+						<For each={() => state().ids}>
+							{(id, idx) => (
+								<Show
+									when={() => editingId() === id}
+									fallback={
+										<row key={`row-${id}`} motionKey={id} align="center" gap="xs">
+											<button
+												key={`grab-${id}`}
+												role="omp.btn"
+												variant="quiet"
+												size="sm"
+												on={() => (grabbedId() === id ? true : undefined)}
+												text={() => {
+													const g = grabbedId();
+													if (g === id) return "⠿";
+													return g !== undefined ? "↳" : "⠿";
+												}}
+												aria={() => (grabbedId() === undefined ? `Pick up suggestion ${idx() + 1} to reorder` : `Drop here at #${idx() + 1}`)}
+												actions={{ click: `grab:${id}` }}
+												title={() =>
+													grabbedId() === id
+														? "Drop in place (Enter/Esc)"
+														: grabbedId() !== undefined
+															? "Drop grabbed suggestion here"
+															: "Pick up to move (m), then click target row"
+												}
+											/>
+											<button
+												key={`chk-${id}`}
+												role="omp.ask.pill"
+												size="sm"
+												on={() => (state().selected[idx()] ? true : undefined)}
+												icon={() => (state().selected[idx()] ? "check" : undefined)}
+												text={() => (state().selected[idx()] ? "" : `${idx() + 1}`)}
+												aria={() => `Toggle suggestion ${idx() + 1}`}
+												actions={{ click: `toggle:${id}` }}
+												title="Toggle selection (Space)"
+											/>
+											<text
+												key={`txt-${id}`}
+												grow={1}
+												wrap="word"
+												actions={{ click: `row-click:${id}`, dblclick: `edit:${id}` }}
+												spans={() => {
+													const s = state();
+													const i = idx();
+													const active = s.cursor === i;
+													const picked = s.selected[i];
+													const edited = isItemEdited(s, i);
+													const grabbed = grabbedId() === id;
+													const out: Array<{ t: string; s?: string }> = [];
+													if (grabbed) out.push({ t: "↕ ", s: "accent" });
+													else if (active) out.push({ t: "› ", s: "accent" });
+													out.push({
+														t: s.items[i] ?? "",
+														s: grabbed ? "accent" : picked ? "bold" : active ? "accent" : undefined,
+													});
+													if (edited) out.push({ t: " (edited)", s: "muted" });
+													return out;
+												}}
+											/>
+											<button
+												key={`up-${id}`}
+												role="omp.btn"
+												variant="quiet"
+												size="sm"
+												text="↑"
+												disabled={() => (idx() === 0 ? "Already first" : false)}
+												aria={() => `Move suggestion ${idx() + 1} up`}
+												actions={{ click: `move-up:${id}` }}
+												title="Move up (Alt+↑ / K)"
+											/>
+											<button
+												key={`down-${id}`}
+												role="omp.btn"
+												variant="quiet"
+												size="sm"
+												text="↓"
+												disabled={() => (idx() >= state().items.length - 1 ? "Already last" : false)}
+												aria={() => `Move suggestion ${idx() + 1} down`}
+												actions={{ click: `move-down:${id}` }}
+												title="Move down (Alt+↓ / J)"
+											/>
+											<button
+												key={`edit-btn-${id}`}
+												role="omp.btn"
+												size="sm"
+												icon="pen"
+												text=""
+												aria={() => `Edit suggestion ${idx() + 1}`}
+												actions={{ click: `edit:${id}` }}
+												title="Edit suggestion (e or double-click)"
+											/>
+											<button
+												key={`copy-btn-${id}`}
+												role="omp.btn"
+												size="sm"
+												icon="clipboard"
+												text=""
+												aria={() => `Copy suggestion ${idx() + 1}`}
+												actions={{ click: `copy:${id}` }}
+												title="Copy suggestion (c)"
+											/>
+										</row>
+									}
+								>
+									<row key={`edit-row-${id}`} motionKey={id} align="center" gap="xs">
+										<input
+											key={`edit-input-${id}`}
+											prompt={() => `${idx() + 1}. `}
+											sendable={false}
 											grow={1}
-											wrap="word"
-											actions={{ click: `row-click:${id}`, dblclick: `edit:${id}` }}
-											spans={() => {
-												const s = state();
-												const i = idx();
-												const active = s.cursor === i;
-												const picked = s.selected[i];
-												const edited = isItemEdited(s, i);
-												const grabbed = grabbedId() === id;
-												const out: Array<{ t: string; s?: string }> = [];
-												if (grabbed) out.push({ t: "↕ ", s: "accent" });
-												else if (active) out.push({ t: "› ", s: "accent" });
-												out.push({
-													t: s.items[i] ?? "",
-													s: grabbed ? "accent" : picked ? "bold" : active ? "accent" : undefined,
-												});
-												if (edited) out.push({ t: " (edited)", s: "muted" });
-												return out;
+											text={() => editLine().text}
+											cursor={() => editLine().cursor}
+											ref={node => {
+												if (typeof ui?.focus === "function") ui.focus(node);
+											}}
+											onEdit={edit => {
+												const next = applyTextEdit(editLine(), edit);
+												if (next) editLine.set(next);
+											}}
+											onKey={key => {
+												if (key.id === "enter") {
+													saveEdit(id);
+													return true;
+												}
+												if (key.id === "escape") {
+													cancelEdit();
+													return true;
+												}
+												return false;
 											}}
 										/>
 										<button
-											key={`up-${id}`}
+											key={`save-${id}`}
 											role="omp.btn"
-											variant="quiet"
 											size="sm"
-											text="↑"
-											disabled={() => (idx() === 0 ? "Already first" : false)}
-											aria={() => `Move suggestion ${idx() + 1} up`}
-											actions={{ click: `move-up:${id}` }}
-											title="Move up (Alt+↑ / K)"
+											icon="check"
+											text="Save"
+											actions={{ click: `save-edit:${id}` }}
+											title="Save edit (Enter)"
 										/>
 										<button
-											key={`down-${id}`}
-											role="omp.btn"
-											variant="quiet"
-											size="sm"
-											text="↓"
-											disabled={() => (idx() >= state().items.length - 1 ? "Already last" : false)}
-											aria={() => `Move suggestion ${idx() + 1} down`}
-											actions={{ click: `move-down:${id}` }}
-											title="Move down (Alt+↓ / J)"
-										/>
-										<button
-											key={`edit-btn-${id}`}
+											key={`cancel-edit-${id}`}
 											role="omp.btn"
 											size="sm"
-											icon="pen"
+											icon="x"
 											text=""
-											aria={() => `Edit suggestion ${idx() + 1}`}
-											actions={{ click: `edit:${id}` }}
-											title="Edit suggestion (e or double-click)"
-										/>
-										<button
-											key={`copy-btn-${id}`}
-											role="omp.btn"
-											size="sm"
-											icon="clipboard"
-											text=""
-											aria={() => `Copy suggestion ${idx() + 1}`}
-											actions={{ click: `copy:${id}` }}
-											title="Copy suggestion (c)"
+											aria="Cancel edit"
+											actions={{ click: "cancel-edit" }}
+											title="Cancel edit (Esc)"
 										/>
 									</row>
-								}
-							>
-								<row key={`edit-row-${id}`} motionKey={id} align="center" gap="xs">
-									<input
-										key={`edit-input-${id}`}
-										prompt={() => `${idx() + 1}. `}
-										sendable={false}
-										grow={1}
-										text={() => editLine().text}
-										cursor={() => editLine().cursor}
-										ref={node => {
-											if (typeof ui?.focus === "function") ui.focus(node);
-										}}
-										onEdit={edit => {
-											const next = applyTextEdit(editLine(), edit);
-											if (next) editLine.set(next);
-										}}
-										onKey={key => {
-											if (key.id === "enter") {
-												saveEdit(id);
-												return true;
-											}
-											if (key.id === "escape") {
-												cancelEdit();
-												return true;
-											}
-											return false;
-										}}
-									/>
-									<button
-										key={`save-${id}`}
-										role="omp.btn"
-										size="sm"
-										icon="check"
-										text="Save"
-										actions={{ click: `save-edit:${id}` }}
-										title="Save edit (Enter)"
-									/>
-									<button
-										key={`cancel-edit-${id}`}
-										role="omp.btn"
-										size="sm"
-										icon="x"
-										text=""
-										aria="Cancel edit"
-										actions={{ click: "cancel-edit" }}
-										title="Cancel edit (Esc)"
-									/>
-								</row>
-							</Show>
-						)}
-					</For>
-				</col>
+								</Show>
+							)}
+						</For>
+					</col>
 				</Show>
 
 				<row key="actions" role="omp.actions" align="center" gap="xs" wrap>
@@ -662,6 +685,25 @@ export async function openPredictionPicker(
 							text={() => (loading() ? "Refreshing…" : "↻ Refresh")}
 							actions={{ click: "refresh" }}
 							title="Regenerate predictions (r)"
+						/>
+					) : null}
+					<button
+						key="deep-btn"
+						role="omp.btn"
+						size="sm"
+						disabled={() => (state().items.length === 0 ? "No predictions" : false)}
+						text="⚡ /deep"
+						actions={{ click: "insert-deep" }}
+						title="Insert selected (or focused) wrapped in /deep (d)"
+					/>
+					{showReuse ? (
+						<button
+							key="reuse-btn"
+							role="omp.btn"
+							size="sm"
+							text="♻ /reuse"
+							actions={{ click: "insert-reuse" }}
+							title="Harvest remaining value from warm context with no new reads (u)"
 						/>
 					) : null}
 					<spacer grow={1} />

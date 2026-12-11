@@ -247,3 +247,30 @@ export function getSelectedPickerItems(state: PickerState, fallbackToCursor = fa
 export function isItemEdited(state: PickerState, index: number): boolean {
 	return state.items[index] !== state.original[index];
 }
+
+const DEEP_PREFIX_RE = /^\/deep(?:\s|$)/i;
+
+/** Prefix text with `/deep ` unless it already starts with `/deep`. */
+export function wrapWithDeep(text: string): string {
+	const trimmed = text.trim();
+	if (!trimmed) return "/deep ";
+	if (DEEP_PREFIX_RE.test(trimmed)) return trimmed;
+	return `/deep ${trimmed}`;
+}
+
+/** Count user turns in session entries (for turn-0 `/deep` hint and warm-context `/reuse` gating). */
+export function countUserTurns(entries: readonly SessionEntryLike[]): number {
+	let turns = 0;
+	for (const entry of entries) {
+		if (entry?.type === "message" && entry.message?.role === "user") turns += 1;
+	}
+	return turns;
+}
+
+export function isTurnZero(entries: readonly SessionEntryLike[]): boolean {
+	return countUserTurns(entries) === 0;
+}
+
+export function hasWarmContext(entries: readonly SessionEntryLike[], minTurns = 3): boolean {
+	return countUserTurns(entries) >= minTurns;
+}

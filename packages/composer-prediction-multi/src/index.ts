@@ -2,6 +2,8 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import {
 	CUSTOM_ENTRY_TYPE,
 	extractLatestPredictions,
+	hasWarmContext,
+	isTurnZero,
 	mergeIntoComposer,
 	type PredictionSet,
 	renderSuggestionsWidget,
@@ -9,6 +11,7 @@ import {
 	type SessionEntryLike,
 	selectAllOptionLabel,
 	WIDGET_KEY,
+	wrapWithDeep,
 } from "./helpers";
 import {
 	defaultLogPath,
@@ -26,7 +29,9 @@ import {
 
 export const PICK_KEY = "alt+s";
 export const ALL_KEY = "alt+e";
+export const DEEP_KEY = "alt+d";
 const STATUS_KEY = "composer-prediction-multi";
+const DEEP_HINT_STATUS_KEY = "composer-deep-hint";
 
 export default function composerPredictionMulti(pi: ExtensionAPI): void {
 	pi.setLabel("composer-prediction-multi");
@@ -47,6 +52,18 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		if (typeof ctx.ui.setStatus === "function") {
 			ctx.ui.setStatus(STATUS_KEY, text);
 		}
+	};
+
+	const updateDeepHintPill = (ctx: Pick<ExtensionContext, "hasUI" | "ui" | "sessionManager">): void => {
+		if (!ctx.hasUI || typeof ctx.ui.setStatus !== "function") return;
+		const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
+		ctx.ui.setStatus(DEEP_HINT_STATUS_KEY, isTurnZero(entries) ? "Alt+D /deep" : undefined);
+	};
+
+	const prefixDeepInComposer = (ctx: Pick<ExtensionContext, "hasUI" | "ui">): void => {
+		if (!ctx.hasUI) return;
+		hideWidget(ctx);
+		ctx.ui.setEditorText(wrapWithDeep(ctx.ui.getEditorText()));
 	};
 
 	const cancelPendingPrediction = (): void => {
@@ -186,12 +203,12 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 			const result = useNative
 				? await fetchNativePredictions(ctx.runEphemeralTurn as EphemeralTurnRunner, entries, signal, onRetry)
 				: await fetchFastPredictions(
-						ctx.modelRegistry as unknown as ModelRegistryLike,
-						modelSpec,
-						entries,
-						signal,
-						onRetry,
-					);
+					ctx.modelRegistry as unknown as ModelRegistryLike,
+					modelSpec,
+					entries,
+					signal,
+					onRetry,
+				);
 			if (signal?.aborted) return { choices: [] };
 			if (!result || result.choices.length === 0) {
 				setStatusPill(ctx, undefined);
@@ -258,15 +275,20 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 				try {
 					// @oh-my-pi/pi-tui is host-injected inside the omp binary and absent during standalone bun test runs.
 					const { openPredictionPicker } = await import("./picker");
+					const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
 					const outcome = await openPredictionPicker(ctx, choices, {
 						abortSignal: controller.signal,
 						sourceModel,
+						showReuse: hasWarmContext(entries),
 						onRefresh: signal => requestPredictionsNow(ctx, signal),
 					});
 					if (!outcome || outcome.picked.length === 0) return;
-					ctx.ui.setEditorText(
-						mergeIntoComposer(ctx.ui.getEditorText(), [...choices, ...outcome.allItems], outcome.picked),
-					);
+					if (outcome.mode === "reuse") {
+						ctx.ui.setEditorText("/reuse");
+						return;
+					}
+					const merged = mergeIntoComposer(ctx.ui.getEditorText(), [...choices, ...outcome.allItems], outcome.picked);
+					ctx.ui.setEditorText(outcome.mode === "deep" ? wrapWithDeep(merged) : merged);
 					return;
 				} catch (err) {
 					// Fall back to askDialog if host lacks @oh-my-pi/pi-tui JSX runtime.
@@ -349,6 +371,10 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 				insertAll(ctx);
 				return true;
 			}
+			if (key.id === DEEP_KEY) {
+				prefixDeepInComposer(ctx);
+				return true;
+			}
 			if (key.id === "tab") {
 				const draft = ctx.ui.getEditorText();
 				const { choices } = getPredictionSet(ctx);
@@ -378,6 +404,7 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 			}
 			return false;
 		});
+		updateDeepHintPill(ctx);
 		const saved = getPredictionSet(ctx);
 		showSuggestionsWidget(ctx, saved.choices, saved.sourceModel);
 		if (saved.choices.length === 0 && (typeof ctx.isIdle !== "function" || ctx.isIdle())) {
@@ -418,6 +445,9 @@ export default function composerPredictionMulti(pi: ExtensionAPI): void {
 		closePicker();
 		hideWidget(ctx);
 		setStatusPill(ctx, undefined);
+		if (ctx.hasUI && typeof ctx.ui.setStatus === "function") {
+			ctx.ui.setStatus(DEEP_HINT_STATUS_KEY, undefined);
+		}
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
