@@ -1,0 +1,12 @@
+{
+	"name": "@ankitg12/cache-miss-router",
+	"version": "0.2.0",
+	"description": "Passive prompt-cache miss diagnostics & telemetry (plus legacy unenabled router) for Oh-My-Pi",
+	"module": "src/index.ts",
+	"type": "module",
+	"omp": {
+		"extensions": [
+			"./src/diagnostics.ts"
+		]
+	}
+}

@@ -1,0 +1,15 @@
+{
+  "name": "@ankitg12/tool-admission",
+  "version": "1.0.0",
+  "description": "Unified tool admission and approval gate for learn, manage_skill, and task tools",
+  "main": "src/index.ts",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.0",
+    "@types/node": "^26.4.0"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/ankitg12/omp-extensions/packages/tool-admission/tool-admission.schema.json",
+
+  "title": "tool-admission configuration",
+  "description": "Configuration for the Oh My Pi tool-admission extension (~/.omp/agent/tool-admission.yml).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "strict": {
+      "type": "object",
+      "description": "Control whether tool calls require user approval and which tools are exempt.",
+      "default": {},
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable strict approval in the configured projects; OMP_STRICT overrides this setting."
+        },
+        "projects": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Project directories where strict mode applies; an empty list applies it everywhere. A leading ~/ expands to the home directory."
+        },
+        "allow": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Tool names exempt from strict approval; merged with OMP_STRICT_ALLOW."
+        }
+      }
+    }
+  }
+}
