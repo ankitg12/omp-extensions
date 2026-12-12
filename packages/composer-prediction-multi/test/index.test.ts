@@ -474,7 +474,7 @@ describe("native ephemeral-turn prediction mode", () => {
 	test("isNativeModelSpec matches native case-insensitively", () => {
 		expect(isNativeModelSpec("native")).toBe(true);
 		expect(isNativeModelSpec(" NATIVE ")).toBe(true);
-		expect(isNativeModelSpec("amd-gpt/gpt-6-luna")).toBe(false);
+		expect(isNativeModelSpec("acme-corp/acme-large")).toBe(false);
 		expect(isNativeModelSpec(undefined)).toBe(false);
 	});
 
@@ -493,7 +493,7 @@ describe("native ephemeral-turn prediction mode", () => {
 				replyText: "run the tests\ncommit this change\ncheck cache read logs",
 				assistantMessage: {
 					model: "gemini-4-neon",
-					provider: "amd-gemini",
+					provider: "mock-provider",
 					usage: { input: 180, cacheRead: 42_000, output: 24 },
 				},
 			};
