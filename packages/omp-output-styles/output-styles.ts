@@ -119,6 +119,44 @@ function updateStatus(ui: { setStatus?: (k: string, v: string) => void } | undef
 }
 
 export default function outputStyles(pi: ExtensionAPI) {
+ function wrapLine(text: string, maxWidth: number): string[] {
+  if (text.length <= maxWidth) return [text];
+  const out: string[] = [];
+  let rest = text;
+  while (rest.length > maxWidth) {
+   let cut = rest.lastIndexOf(" ", maxWidth);
+   if (cut <= 0) cut = maxWidth;
+   out.push(rest.slice(0, cut));
+   rest = rest.slice(cut).trimStart();
+  }
+  if (rest.length > 0) out.push(rest);
+  return out;
+ }
+
+ pi.registerMessageRenderer?.("omp-output-styles", (message, options, theme) => {
+  const rawText = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+  const details = "details" in message && message.details && typeof message.details === "object" ? message.details : undefined;
+  const prompt = details && "prompt" in details && typeof details.prompt === "string" ? details.prompt : undefined;
+  const displayText = options?.expanded && prompt ? `${rawText}\n${prompt}` : rawText;
+  const sourceLines = displayText.split("\n");
+  return {
+   render: (width: number) => {
+    const innerWidth = Math.max(10, width - 2);
+    const header = theme.fg("muted", "│ [omp-output-styles → systemPrompt]".slice(0, width));
+    const rows: string[] = [header];
+    for (const line of sourceLines) {
+     for (const chunk of wrapLine(line, innerWidth)) {
+      rows.push(theme.fg("dim", `│ ${chunk}`));
+     }
+    }
+    return rows;
+   },
+   isTranscriptBlockCompact: () => true,
+  };
+ });
+
+ let lastAnnouncedKey = "";
+
  async function setOrShowStyle(
   args: string | undefined,
   ctx: { ui?: { notify?: (message: string, level?: string) => void; setStatus?: (k: string, v: string) => void }; cwd?: string },
@@ -170,9 +208,14 @@ export default function outputStyles(pi: ExtensionAPI) {
  });
 
  pi.on("session_start", async (_event, ctx) => {
+  lastAnnouncedKey = "";
   const available = getAvailableStyles(ctx.cwd);
   const active = readStyle(available);
   updateStatus(ctx.ui, active);
+ });
+
+ pi.on("session_switch", () => {
+  lastAnnouncedKey = "";
  });
 
  pi.on("before_agent_start", async (event, ctx) => {
@@ -180,6 +223,20 @@ export default function outputStyles(pi: ExtensionAPI) {
   const active = readStyle(available);
   const systemPromptAppend = loadStylePrompt(active, available);
   if (!systemPromptAppend) return undefined;
+
+  const key = `${active}:${systemPromptAppend.length}`;
+  if (key !== lastAnnouncedKey) {
+   lastAnnouncedKey = key;
+   try {
+    pi.sendMessage?.({
+     customType: "omp-output-styles",
+     content: `style=${active} (${systemPromptAppend.length} chars appended)`,
+     display: true,
+     excludeFromContext: true,
+     details: { style: active, chars: systemPromptAppend.length, prompt: systemPromptAppend },
+    } as Parameters<ExtensionAPI["sendMessage"]>[0]);
+   } catch {}
+  }
 
   let basePrompt: unknown;
   if (event && typeof event === "object" && "systemPrompt" in event) {

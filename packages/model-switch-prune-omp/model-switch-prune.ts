@@ -44,6 +44,43 @@ export default function modelSwitchPrune(pi: ExtensionAPI, options: { configPath
 	const config = loadConfig(options.configPath ?? process.env.OMP_MODEL_SWITCH_PRUNE_CONFIG ?? CONFIG_PATH);
 	const logPath = options.debugLogPath ?? process.env.OMP_MODEL_SWITCH_PRUNE_LOG ?? DEBUG_LOG_PATH;
 	let lastKey = "";
+	let lastAnnouncedKey = "";
+
+	function wrapLine(text: string, maxWidth: number): string[] {
+		if (text.length <= maxWidth) return [text];
+		const out: string[] = [];
+		let rest = text;
+		while (rest.length > maxWidth) {
+			let cut = rest.lastIndexOf(" ", maxWidth);
+			if (cut <= 0) cut = maxWidth;
+			out.push(rest.slice(0, cut));
+			rest = rest.slice(cut).trimStart();
+		}
+		if (rest.length > 0) out.push(rest);
+		return out;
+	}
+
+	pi.registerMessageRenderer?.("model-switch-prune", (message, _options, theme) => {
+		const rawText = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+		const sourceLines = rawText.split("\n");
+		return {
+			render: (width: number) => {
+				const innerWidth = Math.max(10, width - 2);
+				const header = theme.fg("muted", "│ [model-switch-prune → wire]".slice(0, width));
+				const rows: string[] = [header];
+				for (const line of sourceLines) {
+					for (const chunk of wrapLine(line, innerWidth)) {
+						rows.push(theme.fg("dim", `│ ${chunk}`));
+					}
+				}
+				return rows;
+			},
+			isTranscriptBlockCompact: () => true,
+		};
+	});
+
+	pi.on("session_start", () => { lastAnnouncedKey = ""; });
+	pi.on("session_switch", () => { lastAnnouncedKey = ""; });
 
 	pi.on("context", (event, ctx) => {
 		const model = ctx.model;
@@ -60,6 +97,20 @@ export default function modelSwitchPrune(pi: ExtensionAPI, options: { configPath
 			}
 		}
 		if (messages === event.messages) return;
+		const announceKey = `${model.id}:${stats.foreignCalls}:${stats.foreignResults}:${stats.kept}:${stats.elided}:${stats.dropped}`;
+		if (announceKey !== lastAnnouncedKey) {
+			lastAnnouncedKey = announceKey;
+			try {
+				const delta = stats.charsBefore > 0 ? `, ${stats.charsBefore}→${stats.charsAfter} chars` : "";
+				pi.sendMessage?.({
+					customType: "model-switch-prune",
+					content: `pruned ${stats.foreignCalls} foreign call(s), ${stats.foreignResults} result(s) (mode=${config.mode}, kept=${stats.kept}, elided=${stats.elided}, dropped=${stats.dropped}${delta}) for ${model.id}`,
+					display: true,
+					excludeFromContext: true,
+					details: { model: model.id, mode: config.mode, ...stats },
+				} as Parameters<ExtensionAPI["sendMessage"]>[0]);
+			} catch {}
+		}
 		return { messages };
 	});
 }
