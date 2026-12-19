@@ -17,6 +17,7 @@ export interface LinkifiedOutput {
 export interface LinkifyOptions {
 	readonly cwd?: string;
 	readonly homeDir?: string;
+	readonly artifactsDir?: string;
 	readonly exists?: (filePath: string) => boolean;
 }
 
@@ -248,7 +249,16 @@ export function linkifyOutput(text: string, options?: LinkifyOptions): Linkified
 		} else if (schemeRaw !== undefined) {
 			const { core, trailing } = splitTrailingPunctuation(schemeRaw);
 			if (core.length > 8 && !core.includes("…")) {
-				pushLink(core, core);
+				let href = core;
+				if (core.startsWith("local://") && options?.artifactsDir && options.exists) {
+					const rest = core.slice("local://".length).split(":")[0] ?? "";
+					const base = options.artifactsDir.replace(/\/$/, "");
+					const candidate = `${base}/local/${rest}`;
+					if (rest && options.exists(candidate)) {
+						href = `file://${candidate.split("/").map(seg => encodeURIComponent(seg)).join("/")}`;
+					}
+				}
+				pushLink(core, href);
 				if (trailing) pushPlain(trailing);
 			} else {
 				pushPlain(full);

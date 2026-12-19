@@ -149,11 +149,13 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 
 	let lastLinks: ExtractedLink[] = [];
 	let currentCwd = process.cwd();
+	let currentArtifactsDir: string | undefined;
 	const homeDir = os.homedir();
 
 	const linkifyOpts = (): LinkifyOptions => ({
 		cwd: currentCwd,
 		homeDir,
+		artifactsDir: currentArtifactsDir,
 		exists: fsSync.existsSync,
 	});
 
@@ -201,6 +203,7 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 		const artifactsDir =
 			ctx.sessionManager.getArtifactsDir?.() ??
 			ctx.sessionManager.getSessionFile()?.replace(/\.jsonl$/, "");
+		currentArtifactsDir = artifactsDir ?? currentArtifactsDir;
 		const spillText = spillId ? await readSpillArtifact(spillId, artifactsDir) : undefined;
 		const rawText = spillText ?? contentText;
 		if (rawText && rawText.length <= MAX_RAW_CAPTURE_BYTES && linkifyOutput(rawText, linkifyOpts()).linkCount > 0) {
@@ -306,6 +309,9 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 
 	const resetState = (ctx: ExtensionContext): void => {
 		currentCwd = ctx.cwd || currentCwd;
+		currentArtifactsDir =
+			ctx.sessionManager.getArtifactsDir?.() ??
+			ctx.sessionManager.getSessionFile()?.replace(/\.jsonl$/, "");
 		lastLinks = [];
 		if (ctx.hasUI) ctx.ui.setWidget(MESSAGE_TYPE, undefined);
 	};

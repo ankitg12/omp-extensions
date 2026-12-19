@@ -130,13 +130,16 @@ describe("linkifyOutput", () => {
 		expect(spans).toEqual([{ t: "> " }, { t: url, s: "accent underline", href: url }]);
 	});
 
-	test("linkifies local://, skill://, and omp:// URIs inline", () => {
+	test("linkifies local://, skill://, and omp:// URIs inline (resolving local:// to session file:// when present)", () => {
 		const input = "Read local://68.log, skill://slack/SKILL.md, and omp://docs/extensions.md.";
-		const { spans, linkCount } = linkifyOutput(input);
+		const { spans, linkCount } = linkifyOutput(input, {
+			artifactsDir: "/sess/abc",
+			exists: p => p === "/sess/abc/local/68.log",
+		});
 		expect(linkCount).toBe(3);
 		expect(spans).toEqual([
 			{ t: "Read " },
-			{ t: "local://68.log", s: "accent underline", href: "local://68.log" },
+			{ t: "local://68.log", s: "accent underline", href: "file:///sess/abc/local/68.log" },
 			{ t: ", " },
 			{ t: "skill://slack/SKILL.md", s: "accent underline", href: "skill://slack/SKILL.md" },
 			{ t: ", and " },
