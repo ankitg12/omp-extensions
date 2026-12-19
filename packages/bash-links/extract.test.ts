@@ -159,12 +159,35 @@ describe("linkifyOutput", () => {
 		expect(linkCount).toBe(3);
 		expect(spans).toEqual([
 			{ t: "Open " },
-			{ t: "~/Notes/omp.md:14", s: "accent underline", href: "file:///home/angaur/Notes/omp.md" },
+			{ t: "~/Notes/omp.md:14", s: "accent underline", href: "file:///home/angaur/Notes/omp.md:14" },
 			{ t: ", " },
 			{ t: "/tmp/report.txt", s: "accent underline", href: "file:///tmp/report.txt" },
 			{ t: ", " },
-			{ t: "./extract.ts:42:3", s: "accent underline", href: "file:///work/extract.ts" },
+			{ t: "./extract.ts:42:3", s: "accent underline", href: "file:///work/extract.ts:42:3" },
 			{ t: ", and /nope/missing.txt (foo/bar)." },
+		]);
+	});
+
+	test("linkifies GitHub owner/repo#N and configured Jira keys while skipping unknown prefixes", () => {
+		const input = "Tracked in can1357/oh-my-pi#23477, PROJ-421, and UNKNOWN-99.";
+		const { spans, linkCount } = linkifyOutput(input, {
+			jiraBases: { PROJ: "https://example.atlassian.net/browse/" },
+		});
+		expect(linkCount).toBe(2);
+		expect(spans).toEqual([
+			{ t: "Tracked in " },
+			{
+				t: "can1357/oh-my-pi#23477",
+				s: "accent underline",
+				href: "https://github.com/can1357/oh-my-pi/issues/23477",
+			},
+			{ t: ", " },
+			{
+				t: "PROJ-421",
+				s: "accent underline",
+				href: "https://example.atlassian.net/browse/PROJ-421",
+			},
+			{ t: ", and UNKNOWN-99." },
 		]);
 	});
 

@@ -1,6 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import * as fsSync from "node:fs";
-import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -9,15 +8,36 @@ import {
 	type LinkifyOptions,
 	type LinkSpan,
 	extractLinks,
-	findRawArtifactId,
 	linkifyOutput,
 } from "./extract";
+import {
+	attachRawSpillDetails,
+	rawTextFromDetails,
+	resolveArtifactsDir,
+	textFromToolContent,
+} from "./spill";
 
 const MESSAGE_TYPE = "bash-links";
 const DEFAULT_MAX_LINKS = 8;
 const EXPANDED_MAX_LINKS = 25;
 const COLLAPSED_PREVIEW_LINES = 14;
-const MAX_RAW_CAPTURE_BYTES = 32_768;
+
+function loadJiraBases(homeDir: string): Readonly<Record<string, string>> {
+	const cfgPath = path.join(homeDir, ".config", "bash-links", "jira.json");
+	try {
+		const parsed = JSON.parse(fsSync.readFileSync(cfgPath, "utf8")) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+		const clean: Record<string, string> = {};
+		for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+			if (/^[A-Z][A-Z0-9]{1,9}$/.test(key) && typeof value === "string" && /^https?:\/\//.test(value)) {
+				clean[key] = value;
+			}
+		}
+		return clean;
+	} catch {
+		return {};
+	}
+}
 
 const BASH_DESCRIPTION = [
 	"Persistent bash shell.",
@@ -56,40 +76,6 @@ function exitCodeFromDetails(details: unknown): number | undefined {
 	return undefined;
 }
 
-function rawTextFromDetails(details: unknown): string | undefined {
-	if (
-		details &&
-		typeof details === "object" &&
-		"__bashLinksRaw" in details &&
-		typeof details.__bashLinksRaw === "string"
-	) {
-		return details.__bashLinksRaw;
-	}
-	return undefined;
-}
-
-async function readSpillArtifact(
-	artifactId: string,
-	artifactsDir: string | null | undefined,
-): Promise<string | undefined> {
-	if (!artifactsDir) return undefined;
-	// OMP stores `local://<id>.log` spills at `<artifactsDir>/local/<id>.log` (legacy: `<artifactsDir>/<id>.log`).
-	const candidates = [
-		path.join(artifactsDir, "local", `${artifactId}.log`),
-		path.join(artifactsDir, `${artifactId}.log`),
-	];
-	for (const artifactPath of candidates) {
-		try {
-			const stat = await fs.stat(artifactPath);
-			if (stat.size > 0 && stat.size <= MAX_RAW_CAPTURE_BYTES) {
-				return await fs.readFile(artifactPath, "utf8");
-			}
-		} catch {
-			// try next candidate
-		}
-	}
-	return undefined;
-}
 
 function linksFromDetails(details: unknown): ExtractedLink[] {
 	if (!details || typeof details !== "object" || !("links" in details)) return [];
@@ -111,24 +97,6 @@ function linksFromDetails(details: unknown): ExtractedLink[] {
 	return result;
 }
 
-function textFromContent(content: unknown): string {
-	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const item of content) {
-		if (
-			item &&
-			typeof item === "object" &&
-			"type" in item &&
-			item.type === "text" &&
-			"text" in item &&
-			typeof item.text === "string" &&
-			item.text.length > 0
-		) {
-			parts.push(item.text);
-		}
-	}
-	return parts.join("\n");
-}
 
 function buildSpans(links: readonly ExtractedLink[], maxLinks: number): LinkSpan[] {
 	const visible = links.slice(0, maxLinks);
@@ -151,12 +119,14 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 	let currentCwd = process.cwd();
 	let currentArtifactsDir: string | undefined;
 	const homeDir = os.homedir();
+	const jiraBases = loadJiraBases(homeDir);
 
 	const linkifyOpts = (): LinkifyOptions => ({
 		cwd: currentCwd,
 		homeDir,
 		artifactsDir: currentArtifactsDir,
 		exists: fsSync.existsSync,
+		jiraBases,
 	});
 
 	const t = pi.arktype;
@@ -196,27 +166,13 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 			throw new Error(`bash-links: native ${toolLabel} tool unavailable for ctx.invokeTool delegation`);
 		}
 		const native = await ctx.invokeTool(params as never, { signal, onUpdate: onUpdate as never });
-		// Native OutputSink runs column-truncation (120B) and line-elision before returning,
-		// spilling the complete pre-truncation stdout to `<artifactsDir>/local/<id>.log`.
-		const contentText = textFromContent(native.content);
-		const spillId = findRawArtifactId(contentText);
-		const artifactsDir =
-			ctx.sessionManager.getArtifactsDir?.() ??
-			ctx.sessionManager.getSessionFile()?.replace(/\.jsonl$/, "");
+		const { result, artifactsDir } = await attachRawSpillDetails(
+			native,
+			ctx.sessionManager,
+			rawText => linkifyOutput(rawText, linkifyOpts()).linkCount > 0,
+		);
 		currentArtifactsDir = artifactsDir ?? currentArtifactsDir;
-		const spillText = spillId ? await readSpillArtifact(spillId, artifactsDir) : undefined;
-		const rawText = spillText ?? contentText;
-		if (rawText && rawText.length <= MAX_RAW_CAPTURE_BYTES && linkifyOutput(rawText, linkifyOpts()).linkCount > 0) {
-			const baseDetails =
-				native.details && typeof native.details === "object"
-					? (native.details as Record<string, unknown>)
-					: {};
-			return {
-				...native,
-				details: { ...baseDetails, __bashLinksRaw: rawText },
-			};
-		}
-		return native;
+		return result;
 	};
 
 	const renderLinkifiedCard = (
@@ -226,7 +182,7 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 		headerTitle: string,
 	) => {
 		if (options.isPartial) return undefined;
-		const fullText = rawTextFromDetails(result.details) ?? textFromContent(result.content);
+		const fullText = rawTextFromDetails(result.details) ?? textFromToolContent(result.content);
 		if (!fullText) return undefined;
 
 		const opts = linkifyOpts();
@@ -309,9 +265,7 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 
 	const resetState = (ctx: ExtensionContext): void => {
 		currentCwd = ctx.cwd || currentCwd;
-		currentArtifactsDir =
-			ctx.sessionManager.getArtifactsDir?.() ??
-			ctx.sessionManager.getSessionFile()?.replace(/\.jsonl$/, "");
+		currentArtifactsDir = resolveArtifactsDir(ctx.sessionManager);
 		lastLinks = [];
 		if (ctx.hasUI) ctx.ui.setWidget(MESSAGE_TYPE, undefined);
 	};
@@ -330,7 +284,7 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 		if (ctx.agent?.kind === "sub") return;
 		if (event.toolName !== "bash" && event.toolName !== "eval") return;
 
-		const sourceText = rawTextFromDetails(event.details) ?? textFromContent(event.content);
+		const sourceText = rawTextFromDetails(event.details) ?? textFromToolContent(event.content);
 		const found = extractLinks(sourceText);
 		if (found.length === 0) return;
 

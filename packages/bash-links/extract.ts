@@ -14,11 +14,14 @@ export interface LinkifiedOutput {
 	readonly linkCount: number;
 }
 
+export { findRawArtifactId } from "./spill";
+
 export interface LinkifyOptions {
 	readonly cwd?: string;
 	readonly homeDir?: string;
 	readonly artifactsDir?: string;
 	readonly exists?: (filePath: string) => boolean;
+	readonly jiraBases?: Readonly<Record<string, string>>;
 }
 
 const MARKDOWN_LINK_RE = /\[([^\]\n]{1,120})\]\((https?:\/\/[^\s)<>]+)\)/g;
@@ -145,8 +148,10 @@ export function extractLinks(text: string): ExtractedLink[] {
 // 3. Bare http(s) URL (optionally truncated with …)
 // 4. OMP/Tern scheme URI: local://..., skill://..., omp://...
 // 5. Local file path: ~/..., /abs/..., or ./rel/... (with optional :line[:col]), verified via options.exists
+// 6. GitHub issue/PR ref: owner/repo#123
+// 7. Jira issue key: PREFIX-123 (only when PREFIX exists in options.jiraBases)
 const INLINE_LINK_RE =
-	/\[([^\]\n]+)\]\((https?:\/\/[^\s)…]+)(…|\))|<(https?:\/\/[^>\s|…]+)(?:…|\|([^>\n]+))?>|(https?:\/\/[^\s<>()[\]"']+)|((?:local|skill|omp):\/\/[^\s<>()[\]"'`]+)|((?:(?<=^|[\s"'`(\[:=,])(?:~\/|\/|\.\/)[^\s<>()[\]"'`]+))/gm;
+	/\[([^\]\n]+)\]\((https?:\/\/[^\s)…]+)(…|\))|<(https?:\/\/[^>\s|…]+)(?:…|\|([^>\n]+))?>|(https?:\/\/[^\s<>()[\]"']+)|((?:local|skill|omp):\/\/[^\s<>()[\]"'`]+)|((?:(?<=^|[\s"'`(\[:=,])(?:~\/|\/|\.\/)[^\s<>()[\]"'`]+))|((?:(?<=^|[\s"'`(\[:=,])[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+\b))|((?:(?<=^|[\s"'`(\[:=,])[A-Z][A-Z0-9]{1,9}-\d+\b))/gm;
 
 function splitTrailingPunctuation(raw: string): { readonly core: string; readonly trailing: string } {
 	let core = raw;
@@ -161,9 +166,10 @@ function resolveLocalFileHref(rawToken: string, options?: LinkifyOptions): { rea
 	const { core, trailing } = splitTrailingPunctuation(rawToken);
 	if (core.length < 3 || core.includes("://")) return undefined;
 
-	// Strip optional :line or :line:col suffix for existence check.
+	// Strip optional :line or :line:col suffix for existence check, but preserve it on the file:// href.
 	const locMatch = core.match(/^(.*?)(:\d+(?::\d+)?)?$/);
 	const basePath = locMatch?.[1] ?? core;
+	const locSuffix = locMatch?.[2] ?? "";
 	if (!basePath || basePath === "/" || basePath === "~/" || basePath === "./") return undefined;
 
 	let absPath = basePath;
@@ -180,7 +186,7 @@ function resolveLocalFileHref(rawToken: string, options?: LinkifyOptions): { rea
 		.split("/")
 		.map(seg => encodeURIComponent(seg))
 		.join("/");
-	return { core, trailing, href: `file://${encoded}` };
+	return { core, trailing, href: `file://${encoded}${locSuffix}` };
 }
 
 export function linkifyOutput(text: string, options?: LinkifyOptions): LinkifiedOutput {
@@ -218,6 +224,8 @@ export function linkifyOutput(text: string, options?: LinkifyOptions): Linkified
 		const bareRaw = match[6];
 		const schemeRaw = match[7];
 		const fileRaw = match[8];
+		const ghRefRaw = match[9];
+		const jiraKeyRaw = match[10];
 
 		if (mdLabel !== undefined && mdUrl !== undefined) {
 			const truncated = mdEnd === "…";
@@ -271,6 +279,20 @@ export function linkifyOutput(text: string, options?: LinkifyOptions): Linkified
 			} else {
 				pushPlain(full);
 			}
+		} else if (ghRefRaw !== undefined) {
+			const hashIdx = ghRefRaw.lastIndexOf("#");
+			const repoSlug = ghRefRaw.slice(0, hashIdx);
+			const issueNum = ghRefRaw.slice(hashIdx + 1);
+			pushLink(ghRefRaw, `https://github.com/${repoSlug}/issues/${issueNum}`);
+		} else if (jiraKeyRaw !== undefined) {
+			const prefix = jiraKeyRaw.slice(0, jiraKeyRaw.indexOf("-"));
+			const base = options?.jiraBases?.[prefix];
+			if (base) {
+				const sep = base.endsWith("/") ? "" : "/";
+				pushLink(jiraKeyRaw, `${base}${sep}${jiraKeyRaw}`);
+			} else {
+				pushPlain(full);
+			}
 		} else {
 			pushPlain(full);
 		}
@@ -282,17 +304,3 @@ export function linkifyOutput(text: string, options?: LinkifyOptions): Linkified
 	return { spans, linkCount };
 }
 
-// OMP writes two kinds of spill notices into truncated bash output:
-// 1. Pre-column-truncation raw spill: "Use local://58.log:raw:21-21 to read line 21 whole"
-// 2. Elision/byte-cap full spill:     "Read local://59.log for full output"
-// Prefer (1) because it predates both 120-byte column truncation and line elision.
-const RAW_COL_SPILL_RE = /\bUse local:\/\/(\d+)\.log:raw:/;
-const FULL_SPILL_RE = /\b(?:Read|Full output:?)\s+local:\/\/(\d+)\.log\b/;
-
-export function findRawArtifactId(text: string): string | undefined {
-	const colMatch = text.match(RAW_COL_SPILL_RE);
-	if (colMatch?.[1]) return colMatch[1];
-	const fullMatch = text.match(FULL_SPILL_RE);
-	if (fullMatch?.[1]) return fullMatch[1];
-	return undefined;
-}
