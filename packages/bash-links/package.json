@@ -1,0 +1,16 @@
+{
+  "name": "@ankitg12/bash-links",
+  "version": "0.1.0",
+  "description": "Render clickable links from Bash tool output in Tern/OMP above the composer",
+  "license": "MIT",
+  "author": "Ankit Gaur",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "bash-links",
+    "tern"
+  ],
+  "pi": {
+    "extensions": ["./bash-links.tsx"]
+  }
+}
