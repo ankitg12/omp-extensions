@@ -159,6 +159,7 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 		label: "Bash",
 		description: BASH_DESCRIPTION,
 		parameters: bashParameters,
+		mergeCallAndResult: true,
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			if (!ctx.invokeTool) {
 				throw new Error("bash-links: native bash tool unavailable for ctx.invokeTool delegation");
