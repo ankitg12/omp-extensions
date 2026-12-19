@@ -6,6 +6,7 @@ const MESSAGE_TYPE = "bash-links";
 const DEFAULT_MAX_LINKS = 8;
 const EXPANDED_MAX_LINKS = 25;
 const COLLAPSED_PREVIEW_LINES = 14;
+const MAX_RAW_CAPTURE_BYTES = 32_768;
 
 const BASH_DESCRIPTION = [
 	"Persistent bash shell.",
@@ -34,6 +35,18 @@ function commandFromArgs(args: unknown): string {
 function exitCodeFromDetails(details: unknown): number | undefined {
 	if (details && typeof details === "object" && "exitCode" in details && typeof details.exitCode === "number") {
 		return details.exitCode;
+	}
+	return undefined;
+}
+
+function rawTextFromDetails(details: unknown): string | undefined {
+	if (
+		details &&
+		typeof details === "object" &&
+		"__bashLinksRaw" in details &&
+		typeof details.__bashLinksRaw === "string"
+	) {
+		return details.__bashLinksRaw;
 	}
 	return undefined;
 }
@@ -125,11 +138,24 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 			if (!ctx.invokeTool) {
 				throw new Error("bash-links: native bash tool unavailable for ctx.invokeTool delegation");
 			}
-			return ctx.invokeTool(params, { signal, onUpdate });
+			const native = await ctx.invokeTool(params, { signal, onUpdate });
+			// Capture raw stdout before outer `tool_result` middleware elides/truncates `result.content` for the LLM.
+			const rawText = textFromContent(native.content);
+			if (rawText && rawText.length <= MAX_RAW_CAPTURE_BYTES && linkifyOutput(rawText).linkCount > 0) {
+				const baseDetails =
+					native.details && typeof native.details === "object"
+						? (native.details as Record<string, unknown>)
+						: {};
+				return {
+					...native,
+					details: { ...baseDetails, __bashLinksRaw: rawText },
+				};
+			}
+			return native;
 		},
 		renderResult(result, options, _theme, args) {
 			if (options.isPartial) return undefined;
-			const fullText = textFromContent(result.content);
+			const fullText = rawTextFromDetails(result.details) ?? textFromContent(result.content);
 			if (!fullText) return undefined;
 
 			// Check full output first so commands without any URLs keep the untouched native Bash card.
