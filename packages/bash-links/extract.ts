@@ -14,6 +14,12 @@ export interface LinkifiedOutput {
 	readonly linkCount: number;
 }
 
+export interface LinkifyOptions {
+	readonly cwd?: string;
+	readonly homeDir?: string;
+	readonly exists?: (filePath: string) => boolean;
+}
+
 const MARKDOWN_LINK_RE = /\[([^\]\n]{1,120})\]\((https?:\/\/[^\s)<>]+)\)/g;
 const BARE_URL_RE = /https?:\/\/[^\s"'<>()[\]{}|^`]+/g;
 const SLACK_RESULT_CHANNEL_RE = /^Channel:\s*(#\S+|[^\n(]+?)(?:\s*\(ID:\s*[A-Z0-9]+\))?\s*$/;
@@ -136,10 +142,47 @@ export function extractLinks(text: string): ExtractedLink[] {
 // 1. Markdown link: [label](https://...) or OMP 120-byte truncated [label](https://...…
 // 2. Slack angle link: <https://...|label> or <https://...>
 // 3. Bare http(s) URL (optionally truncated with …)
+// 4. OMP/Tern scheme URI: local://..., skill://..., omp://...
+// 5. Local file path: ~/..., /abs/..., or ./rel/... (with optional :line[:col]), verified via options.exists
 const INLINE_LINK_RE =
-	/\[([^\]\n]+)\]\((https?:\/\/[^\s)…]+)(…|\))|<(https?:\/\/[^>\s|…]+)(?:…|\|([^>\n]+))?>|(https?:\/\/[^\s<>()[\]"']+)/g;
+	/\[([^\]\n]+)\]\((https?:\/\/[^\s)…]+)(…|\))|<(https?:\/\/[^>\s|…]+)(?:…|\|([^>\n]+))?>|(https?:\/\/[^\s<>()[\]"']+)|((?:local|skill|omp):\/\/[^\s<>()[\]"'`]+)|((?:(?<=^|[\s"'`(\[:=,])(?:~\/|\/|\.\/)[^\s<>()[\]"'`]+))/gm;
 
-export function linkifyOutput(text: string): LinkifiedOutput {
+function splitTrailingPunctuation(raw: string): { readonly core: string; readonly trailing: string } {
+	let core = raw;
+	while (core.length > 0 && /[.,;:!?)]$/.test(core)) {
+		core = core.slice(0, -1);
+	}
+	return { core, trailing: raw.slice(core.length) };
+}
+
+function resolveLocalFileHref(rawToken: string, options?: LinkifyOptions): { readonly core: string; readonly trailing: string; readonly href: string } | undefined {
+	if (!options?.exists) return undefined;
+	const { core, trailing } = splitTrailingPunctuation(rawToken);
+	if (core.length < 3 || core.includes("://")) return undefined;
+
+	// Strip optional :line or :line:col suffix for existence check.
+	const locMatch = core.match(/^(.*?)(:\d+(?::\d+)?)?$/);
+	const basePath = locMatch?.[1] ?? core;
+	if (!basePath || basePath === "/" || basePath === "~/" || basePath === "./") return undefined;
+
+	let absPath = basePath;
+	if (basePath.startsWith("~/")) {
+		if (!options.homeDir) return undefined;
+		absPath = `${options.homeDir.replace(/\/$/, "")}/${basePath.slice(2)}`;
+	} else if (basePath.startsWith("./")) {
+		if (!options.cwd) return undefined;
+		absPath = `${options.cwd.replace(/\/$/, "")}/${basePath.slice(2)}`;
+	}
+
+	if (!options.exists(absPath)) return undefined;
+	const encoded = absPath
+		.split("/")
+		.map(seg => encodeURIComponent(seg))
+		.join("/");
+	return { core, trailing, href: `file://${encoded}` };
+}
+
+export function linkifyOutput(text: string, options?: LinkifyOptions): LinkifiedOutput {
 	if (!text) return { spans: [], linkCount: 0 };
 
 	const spans: LinkSpan[] = [];
@@ -172,6 +215,8 @@ export function linkifyOutput(text: string): LinkifiedOutput {
 		const slackUrl = match[4];
 		const slackLabel = match[5];
 		const bareRaw = match[6];
+		const schemeRaw = match[7];
+		const fileRaw = match[8];
 
 		if (mdLabel !== undefined && mdUrl !== undefined) {
 			const truncated = mdEnd === "…";
@@ -197,6 +242,22 @@ export function linkifyOutput(text: string): LinkifiedOutput {
 				const trailing = !truncated && bareRaw.startsWith(resolved) ? bareRaw.slice(resolved.length) : "";
 				pushLink(resolved, resolved);
 				if (trailing) pushPlain(trailing);
+			} else {
+				pushPlain(full);
+			}
+		} else if (schemeRaw !== undefined) {
+			const { core, trailing } = splitTrailingPunctuation(schemeRaw);
+			if (core.length > 8 && !core.includes("…")) {
+				pushLink(core, core);
+				if (trailing) pushPlain(trailing);
+			} else {
+				pushPlain(full);
+			}
+		} else if (fileRaw !== undefined) {
+			const resolvedFile = resolveLocalFileHref(fileRaw, options);
+			if (resolvedFile) {
+				pushLink(resolvedFile.core, resolvedFile.href);
+				if (resolvedFile.trailing) pushPlain(resolvedFile.trailing);
 			} else {
 				pushPlain(full);
 			}

@@ -130,6 +130,41 @@ describe("linkifyOutput", () => {
 		expect(spans).toEqual([{ t: "> " }, { t: url, s: "accent underline", href: url }]);
 	});
 
+	test("linkifies local://, skill://, and omp:// URIs inline", () => {
+		const input = "Read local://68.log, skill://slack/SKILL.md, and omp://docs/extensions.md.";
+		const { spans, linkCount } = linkifyOutput(input);
+		expect(linkCount).toBe(3);
+		expect(spans).toEqual([
+			{ t: "Read " },
+			{ t: "local://68.log", s: "accent underline", href: "local://68.log" },
+			{ t: ", " },
+			{ t: "skill://slack/SKILL.md", s: "accent underline", href: "skill://slack/SKILL.md" },
+			{ t: ", and " },
+			{ t: "omp://docs/extensions.md", s: "accent underline", href: "omp://docs/extensions.md" },
+			{ t: "." },
+		]);
+	});
+
+	test("linkifies existing local file paths (~, /abs, ./rel, :line) and skips non-existent paths", () => {
+		const existing = new Set(["/home/angaur/Notes/omp.md", "/tmp/report.txt", "/work/extract.ts"]);
+		const input = "Open ~/Notes/omp.md:14, /tmp/report.txt, ./extract.ts:42:3, and /nope/missing.txt (foo/bar).";
+		const { spans, linkCount } = linkifyOutput(input, {
+			cwd: "/work",
+			homeDir: "/home/angaur",
+			exists: p => existing.has(p),
+		});
+		expect(linkCount).toBe(3);
+		expect(spans).toEqual([
+			{ t: "Open " },
+			{ t: "~/Notes/omp.md:14", s: "accent underline", href: "file:///home/angaur/Notes/omp.md" },
+			{ t: ", " },
+			{ t: "/tmp/report.txt", s: "accent underline", href: "file:///tmp/report.txt" },
+			{ t: ", " },
+			{ t: "./extract.ts:42:3", s: "accent underline", href: "file:///work/extract.ts" },
+			{ t: ", and /nope/missing.txt (foo/bar)." },
+		]);
+	});
+
 	test("returns linkCount 0 for plain text without URLs", () => {
 		const res = linkifyOutput("just stdout\nline 2");
 		expect(res.linkCount).toBe(0);
