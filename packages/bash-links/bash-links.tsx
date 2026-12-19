@@ -1,6 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { type ExtractedLink, type LinkSpan, extractLinks, linkifyOutput } from "./extract";
+import { type ExtractedLink, type LinkSpan, extractLinks, findRawArtifactId, linkifyOutput } from "./extract";
 
 const MESSAGE_TYPE = "bash-links";
 const DEFAULT_MAX_LINKS = 8;
@@ -49,6 +51,18 @@ function rawTextFromDetails(details: unknown): string | undefined {
 		return details.__bashLinksRaw;
 	}
 	return undefined;
+}
+
+async function readSpillArtifact(artifactId: string, sessionFile: string | undefined): Promise<string | undefined> {
+	if (!sessionFile?.endsWith(".jsonl")) return undefined;
+	const artifactPath = path.join(sessionFile.slice(0, -".jsonl".length), `${artifactId}.log`);
+	try {
+		const stat = await fs.stat(artifactPath);
+		if (stat.size <= 0 || stat.size > MAX_RAW_CAPTURE_BYTES) return undefined;
+		return await fs.readFile(artifactPath, "utf8");
+	} catch {
+		return undefined;
+	}
 }
 
 function linksFromDetails(details: unknown): ExtractedLink[] {
@@ -139,8 +153,14 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 				throw new Error("bash-links: native bash tool unavailable for ctx.invokeTool delegation");
 			}
 			const native = await ctx.invokeTool(params, { signal, onUpdate });
-			// Capture raw stdout before outer `tool_result` middleware elides/truncates `result.content` for the LLM.
-			const rawText = textFromContent(native.content);
+			// Native `bash` OutputSink runs column-truncation (120B) and line-elision before returning,
+			// spilling the complete pre-truncation stdout to `<sessionDir>/<id>.log`.
+			const contentText = textFromContent(native.content);
+			const spillId = findRawArtifactId(contentText);
+			const spillText = spillId
+				? await readSpillArtifact(spillId, ctx.sessionManager.getSessionFile())
+				: undefined;
+			const rawText = spillText ?? contentText;
 			if (rawText && rawText.length <= MAX_RAW_CAPTURE_BYTES && linkifyOutput(rawText).linkCount > 0) {
 				const baseDetails =
 					native.details && typeof native.details === "object"
@@ -227,7 +247,8 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 		if (ctx.agent?.kind === "sub") return;
 		if (event.toolName !== "bash" && event.toolName !== "eval") return;
 
-		const found = extractLinks(textFromContent(event.content));
+		const sourceText = rawTextFromDetails(event.details) ?? textFromContent(event.content);
+		const found = extractLinks(sourceText);
 		if (found.length === 0) return;
 
 		lastLinks = found;

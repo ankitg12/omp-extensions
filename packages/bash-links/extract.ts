@@ -210,3 +210,18 @@ export function linkifyOutput(text: string): LinkifiedOutput {
 	if (cursor < text.length) pushPlain(text.slice(cursor));
 	return { spans, linkCount };
 }
+
+// OMP writes two kinds of spill notices into truncated bash output:
+// 1. Pre-column-truncation raw spill: "Use local://58.log:raw:21-21 to read line 21 whole"
+// 2. Elision/byte-cap full spill:     "Read local://59.log for full output"
+// Prefer (1) because it predates both 120-byte column truncation and line elision.
+const RAW_COL_SPILL_RE = /\bUse local:\/\/(\d+)\.log:raw:/;
+const FULL_SPILL_RE = /\b(?:Read|Full output:?)\s+local:\/\/(\d+)\.log\b/;
+
+export function findRawArtifactId(text: string): string | undefined {
+	const colMatch = text.match(RAW_COL_SPILL_RE);
+	if (colMatch?.[1]) return colMatch[1];
+	const fullMatch = text.match(FULL_SPILL_RE);
+	if (fullMatch?.[1]) return fullMatch[1];
+	return undefined;
+}

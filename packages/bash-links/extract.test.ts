@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { cleanUrl, extractLinks, linkifyOutput } from "./extract";
+import { cleanUrl, extractLinks, findRawArtifactId, linkifyOutput } from "./extract";
 
 describe("cleanUrl", () => {
 	test("strips trailing markdown and sentence punctuation", () => {
@@ -122,9 +122,34 @@ describe("linkifyOutput", () => {
 		]);
 	});
 
+	test("linkifies bare Slack angle links without a pipe label", () => {
+		const url =
+			"https://github.com/RegularJoe-CEO/flash-attention/blob/96e71060c2fa747b71de4827b010a878e7f76d66/benchmarks/benchmark_waller_comprehensive_v2.py#L161";
+		const { spans, linkCount } = linkifyOutput(`> <${url}>`);
+		expect(linkCount).toBe(1);
+		expect(spans).toEqual([{ t: "> " }, { t: url, s: "accent underline", href: url }]);
+	});
+
 	test("returns linkCount 0 for plain text without URLs", () => {
 		const res = linkifyOutput("just stdout\nline 2");
 		expect(res.linkCount).toBe(0);
 		expect(res.spans).toEqual([{ t: "just stdout\nline 2" }]);
+	});
+});
+
+describe("findRawArtifactId", () => {
+	test("prefers pre-column-truncation local://N.log:raw spill over post-truncation elision spill", () => {
+		const notice =
+			"[Showing lines 1-15 and 41-55 of 55; 25 middle lines (1.4KB) elided. Read local://59.log for full output. Some lines truncated to 120 bytes. Use local://58.log:raw:21-21 to read line 21 whole]";
+		expect(findRawArtifactId(notice)).toBe("58");
+	});
+
+	test("falls back to Read local://N.log when only line elision occurred", () => {
+		const notice = "[Showing lines 1-15 and 41-55 of 55; Read local://59.log for full output.]";
+		expect(findRawArtifactId(notice)).toBe("59");
+	});
+
+	test("returns undefined when no spill notice is present", () => {
+		expect(findRawArtifactId("normal output")).toBeUndefined();
 	});
 });
