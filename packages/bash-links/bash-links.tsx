@@ -53,16 +53,27 @@ function rawTextFromDetails(details: unknown): string | undefined {
 	return undefined;
 }
 
-async function readSpillArtifact(artifactId: string, sessionFile: string | undefined): Promise<string | undefined> {
-	if (!sessionFile?.endsWith(".jsonl")) return undefined;
-	const artifactPath = path.join(sessionFile.slice(0, -".jsonl".length), `${artifactId}.log`);
-	try {
-		const stat = await fs.stat(artifactPath);
-		if (stat.size <= 0 || stat.size > MAX_RAW_CAPTURE_BYTES) return undefined;
-		return await fs.readFile(artifactPath, "utf8");
-	} catch {
-		return undefined;
+async function readSpillArtifact(
+	artifactId: string,
+	artifactsDir: string | null | undefined,
+): Promise<string | undefined> {
+	if (!artifactsDir) return undefined;
+	// OMP stores `local://<id>.log` spills at `<artifactsDir>/local/<id>.log` (legacy: `<artifactsDir>/<id>.log`).
+	const candidates = [
+		path.join(artifactsDir, "local", `${artifactId}.log`),
+		path.join(artifactsDir, `${artifactId}.log`),
+	];
+	for (const artifactPath of candidates) {
+		try {
+			const stat = await fs.stat(artifactPath);
+			if (stat.size > 0 && stat.size <= MAX_RAW_CAPTURE_BYTES) {
+				return await fs.readFile(artifactPath, "utf8");
+			}
+		} catch {
+			// try next candidate
+		}
 	}
+	return undefined;
 }
 
 function linksFromDetails(details: unknown): ExtractedLink[] {
@@ -157,9 +168,10 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 			// spilling the complete pre-truncation stdout to `<sessionDir>/<id>.log`.
 			const contentText = textFromContent(native.content);
 			const spillId = findRawArtifactId(contentText);
-			const spillText = spillId
-				? await readSpillArtifact(spillId, ctx.sessionManager.getSessionFile())
-				: undefined;
+			const artifactsDir =
+				ctx.sessionManager.getArtifactsDir?.() ??
+				ctx.sessionManager.getSessionFile()?.replace(/\.jsonl$/, "");
+			const spillText = spillId ? await readSpillArtifact(spillId, artifactsDir) : undefined;
 			const rawText = spillText ?? contentText;
 			if (rawText && rawText.length <= MAX_RAW_CAPTURE_BYTES && linkifyOutput(rawText).linkCount > 0) {
 				const baseDetails =
