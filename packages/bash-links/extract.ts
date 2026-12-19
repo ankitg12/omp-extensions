@@ -3,6 +3,17 @@ export interface ExtractedLink {
 	readonly label: string;
 }
 
+export interface LinkSpan {
+	readonly t: string;
+	readonly s?: string;
+	readonly href?: string;
+}
+
+export interface LinkifiedOutput {
+	readonly spans: readonly LinkSpan[];
+	readonly linkCount: number;
+}
+
 const MARKDOWN_LINK_RE = /\[([^\]\n]{1,120})\]\((https?:\/\/[^\s)<>]+)\)/g;
 const BARE_URL_RE = /https?:\/\/[^\s"'<>()[\]{}|^`]+/g;
 const SLACK_RESULT_CHANNEL_RE = /^Channel:\s*(#\S+|[^\n(]+?)(?:\s*\(ID:\s*[A-Z0-9]+\))?\s*$/;
@@ -119,4 +130,83 @@ export function extractLinks(text: string): ExtractedLink[] {
 	}
 
 	return links;
+}
+
+// Priority order:
+// 1. Markdown link: [label](https://...) or OMP 120-byte truncated [label](https://...…
+// 2. Slack angle link: <https://...|label> or <https://...>
+// 3. Bare http(s) URL (optionally truncated with …)
+const INLINE_LINK_RE =
+	/\[([^\]\n]+)\]\((https?:\/\/[^\s)…]+)(…|\))|<(https?:\/\/[^>\s|…]+)(?:…|\|([^>\n]+))?>|(https?:\/\/[^\s<>()[\]"']+)/g;
+
+export function linkifyOutput(text: string): LinkifiedOutput {
+	if (!text) return { spans: [], linkCount: 0 };
+
+	const spans: LinkSpan[] = [];
+	let linkCount = 0;
+	let cursor = 0;
+
+	const pushPlain = (chunk: string): void => {
+		if (!chunk) return;
+		const prev = spans[spans.length - 1];
+		if (prev && prev.s === undefined && prev.href === undefined) {
+			spans[spans.length - 1] = { t: prev.t + chunk };
+		} else {
+			spans.push({ t: chunk });
+		}
+	};
+
+	const pushLink = (label: string, url: string): void => {
+		spans.push({ t: label, s: "accent underline", href: url });
+		linkCount += 1;
+	};
+
+	for (const match of text.matchAll(INLINE_LINK_RE)) {
+		const idx = match.index ?? 0;
+		const full = match[0];
+		if (idx > cursor) pushPlain(text.slice(cursor, idx));
+
+		const mdLabel = match[1];
+		const mdUrl = match[2];
+		const mdEnd = match[3];
+		const slackUrl = match[4];
+		const slackLabel = match[5];
+		const bareRaw = match[6];
+
+		if (mdLabel !== undefined && mdUrl !== undefined) {
+			const truncated = mdEnd === "…";
+			const resolved = truncated ? normalizeTruncatedSlackUrl(mdUrl, true) : cleanUrl(mdUrl);
+			if (resolved && !resolved.includes("…")) {
+				pushLink(mdLabel, resolved);
+			} else {
+				pushPlain(full);
+			}
+		} else if (slackUrl !== undefined) {
+			const truncated = full.includes("…");
+			const resolved = truncated ? normalizeTruncatedSlackUrl(slackUrl, true) : cleanUrl(slackUrl);
+			if (resolved && !resolved.includes("…")) {
+				pushLink(slackLabel?.trim() || resolved, resolved);
+			} else {
+				pushPlain(full);
+			}
+		} else if (bareRaw !== undefined) {
+			const truncated = bareRaw.endsWith("…");
+			const rawNoEllipsis = truncated ? bareRaw.slice(0, -1) : bareRaw;
+			const resolved = truncated ? normalizeTruncatedSlackUrl(rawNoEllipsis, true) : cleanUrl(bareRaw);
+			if (resolved && !resolved.includes("…") && resolved.length > 10) {
+				const trailing = !truncated && bareRaw.startsWith(resolved) ? bareRaw.slice(resolved.length) : "";
+				pushLink(resolved, resolved);
+				if (trailing) pushPlain(trailing);
+			} else {
+				pushPlain(full);
+			}
+		} else {
+			pushPlain(full);
+		}
+
+		cursor = idx + full.length;
+	}
+
+	if (cursor < text.length) pushPlain(text.slice(cursor));
+	return { spans, linkCount };
 }

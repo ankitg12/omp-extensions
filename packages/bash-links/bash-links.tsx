@@ -1,17 +1,42 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { type ExtractedLink, extractLinks } from "./extract";
-
-interface LinkSpan {
-	readonly t: string;
-	readonly s?: string;
-	readonly href?: string;
-}
+import { type ExtractedLink, type LinkSpan, extractLinks, linkifyOutput } from "./extract";
 
 const MESSAGE_TYPE = "bash-links";
-const SUPPORTED_TOOLS: Record<string, true> = { bash: true, eval: true };
 const DEFAULT_MAX_LINKS = 8;
 const EXPANDED_MAX_LINKS = 25;
+const COLLAPSED_PREVIEW_LINES = 14;
+
+const BASH_DESCRIPTION = [
+	"Persistent bash shell.",
+	"Each call starts in the session cwd with `set -e` off; `pty` = interactive.",
+	"Run finite commands directly; use `cmd &` for background jobs or `name` + `ready` for long-lived supervised services.",
+	"Supply `timeout` in seconds (`0` disables the deadline unless `tools.maxTimeout` caps it); `notify` (regex) reports matching lines once backgrounded.",
+].join("\n");
+
+function previewText(text: string, expanded: boolean): { readonly body: string; readonly hiddenLines: number } {
+	if (expanded) return { body: text, hiddenLines: 0 };
+	const lines = text.split("\n");
+	if (lines.length <= COLLAPSED_PREVIEW_LINES) return { body: text, hiddenLines: 0 };
+	return {
+		body: lines.slice(0, COLLAPSED_PREVIEW_LINES).join("\n"),
+		hiddenLines: lines.length - COLLAPSED_PREVIEW_LINES,
+	};
+}
+
+function commandFromArgs(args: unknown): string {
+	if (args && typeof args === "object" && "command" in args && typeof args.command === "string") {
+		return args.command;
+	}
+	return "";
+}
+
+function exitCodeFromDetails(details: unknown): number | undefined {
+	if (details && typeof details === "object" && "exitCode" in details && typeof details.exitCode === "number") {
+		return details.exitCode;
+	}
+	return undefined;
+}
 
 function linksFromDetails(details: unknown): ExtractedLink[] {
 	if (!details || typeof details !== "object" || !("links" in details)) return [];
@@ -69,9 +94,69 @@ function buildSpans(links: readonly ExtractedLink[], maxLinks: number): LinkSpan
 export default function bashLinksExtension(pi: ExtensionAPI) {
 	pi.setLabel("bash-links");
 
-	let turnLinks: ExtractedLink[] = [];
+	let evalTurnLinks: ExtractedLink[] = [];
 	let lastLinks: ExtractedLink[] = [];
 
+	const t = pi.arktype;
+	const readySchema = t({
+		"log?": "string",
+		"port?": "number",
+		"host?": "string",
+		"timeout?": "number",
+	});
+	const bashParameters = t({
+		command: "string",
+		"timeout?": "number",
+		"pty?": "boolean",
+		"async?": "boolean",
+		"notify?": "string",
+		"name?": "string",
+		"ready?": readySchema,
+	});
+
+	// Shadow built-in `bash` via ctx.invokeTool so URLs render literally inline inside the Bash card.
+	// Commands without URLs (or still streaming) return undefined to keep the native Bash card untouched.
+	pi.registerTool({
+		name: "bash",
+		label: "Bash",
+		description: BASH_DESCRIPTION,
+		parameters: bashParameters,
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			if (!ctx.invokeTool) {
+				throw new Error("bash-links: native bash tool unavailable for ctx.invokeTool delegation");
+			}
+			return ctx.invokeTool(params, { signal, onUpdate });
+		},
+		renderResult(result, options, _theme, args) {
+			if (options.isPartial) return undefined;
+			const fullText = textFromContent(result.content);
+			if (!fullText) return undefined;
+
+			// Check full output first so commands without any URLs keep the untouched native Bash card.
+			const { linkCount: totalLinks } = linkifyOutput(fullText);
+			if (totalLinks === 0) return undefined;
+
+			const { body, hiddenLines } = previewText(fullText, options.expanded);
+			const { spans } = linkifyOutput(body);
+			const cmd = commandFromArgs(args);
+			const exitCode = exitCodeFromDetails(result.details);
+
+			return (
+				<col>
+					{cmd ? <text spans={[{ t: "$ ", s: "dim" }, { t: cmd, s: "toolTitle" }]} wrap="word" /> : undefined}
+					<text spans={[...spans]} wrap="word" />
+					{hiddenLines > 0 ? (
+						<text spans={[{ t: `… (+${hiddenLines} more lines — Ctrl+O to expand)`, s: "dim" }]} />
+					) : undefined}
+					{exitCode !== undefined && exitCode !== 0 ? (
+						<text spans={[{ t: `exit ${exitCode}`, s: "error" }]} />
+					) : undefined}
+				</col>
+			);
+		},
+	});
+
+	// Keep zero-token citation row for `eval` (and `/links` command).
 	pi.registerMessageRenderer(MESSAGE_TYPE, (message, { expanded }) => {
 		const links = linksFromDetails(message.details);
 		if (links.length === 0) return undefined;
@@ -79,7 +164,7 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 		return <text spans={buildSpans(links, limit)} wrap="word" />;
 	});
 
-	const emitInlineLinks = (links: readonly ExtractedLink[], showAll = false): void => {
+	const emitCitationRow = (links: readonly ExtractedLink[], showAll = false): void => {
 		if (links.length === 0) return;
 		const slice = showAll ? links.slice(0, EXPANDED_MAX_LINKS) : [...links];
 		pi.sendMessage({
@@ -92,9 +177,8 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 	};
 
 	const resetState = (ctx: ExtensionContext): void => {
-		turnLinks = [];
+		evalTurnLinks = [];
 		lastLinks = [];
-		// Clear any legacy aboveEditor widget left over from an earlier version before /reload.
 		if (ctx.hasUI) ctx.ui.setWidget(MESSAGE_TYPE, undefined);
 	};
 
@@ -110,42 +194,44 @@ export default function bashLinksExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_start", (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
-		turnLinks = [];
+		evalTurnLinks = [];
 	});
 
 	pi.on("tool_result", (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
-		if (!SUPPORTED_TOOLS[event.toolName]) return;
+		if (event.toolName !== "bash" && event.toolName !== "eval") return;
 
-		const text = textFromContent(event.content);
-		const found = extractLinks(text);
+		const found = extractLinks(textFromContent(event.content));
 		if (found.length === 0) return;
 
-		const seen = new Set(turnLinks.map(item => item.url));
-		for (const item of found) {
-			if (!seen.has(item.url)) {
-				seen.add(item.url);
-				turnLinks.push(item);
+		lastLinks = found;
+		if (event.toolName === "eval") {
+			const seen = new Set(evalTurnLinks.map(item => item.url));
+			for (const item of found) {
+				if (!seen.has(item.url)) {
+					seen.add(item.url);
+					evalTurnLinks.push(item);
+				}
 			}
 		}
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
-		if (turnLinks.length === 0) return;
-		lastLinks = [...turnLinks];
-		turnLinks = [];
-		emitInlineLinks(lastLinks);
+		if (evalTurnLinks.length === 0) return;
+		const batch = [...evalTurnLinks];
+		evalTurnLinks = [];
+		emitCitationRow(batch);
 	});
 
 	pi.registerCommand("links", {
-		description: "Print clickable links from the latest bash/eval output inline",
+		description: "Print clickable links from the latest bash/eval output",
 		handler: async (_args, ctx) => {
 			if (lastLinks.length === 0) {
 				ctx.ui.notify("No links captured from bash/eval output yet.", "info");
 				return;
 			}
-			emitInlineLinks(lastLinks, true);
+			emitCitationRow(lastLinks, true);
 		},
 	});
 }

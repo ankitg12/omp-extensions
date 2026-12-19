@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { cleanUrl, extractLinks } from "./extract";
+import { cleanUrl, extractLinks, linkifyOutput } from "./extract";
 
 describe("cleanUrl", () => {
 	test("strips trailing markdown and sentence punctuation", () => {
@@ -79,5 +79,52 @@ describe("extractLinks", () => {
 
 	test("returns empty array when no URLs are present", () => {
 		expect(extractLinks("plain bash output without links")).toEqual([]);
+	});
+});
+
+describe("linkifyOutput", () => {
+	test("linkifies Markdown, Slack angle, truncated Slack permalink, and bare URLs inline", () => {
+		const input = [
+			"Permalink: [link](https://amd.enterprise.slack.com/archives/GL9NAEN9K/p1730736581362529)",
+			"Permalink: [link](https://amd.enterprise.slack.com/archives/C07GK91P54L/p1770378378533189?thread_ts=1770378378.533189…",
+			"> See <https://github.com/org/repo/blob/main/RESULTS.md|this> and https://example.com/doc.",
+			"> Broken <https://github.com/org/repo/benchmarks/bench…",
+		].join("\n");
+
+		const { spans, linkCount } = linkifyOutput(input);
+		expect(linkCount).toBe(4);
+		expect(spans).toEqual([
+			{ t: "Permalink: " },
+			{
+				t: "link",
+				s: "accent underline",
+				href: "https://amd.enterprise.slack.com/archives/GL9NAEN9K/p1730736581362529",
+			},
+			{ t: "\nPermalink: " },
+			{
+				t: "link",
+				s: "accent underline",
+				href: "https://amd.enterprise.slack.com/archives/C07GK91P54L/p1770378378533189",
+			},
+			{ t: "\n> See " },
+			{
+				t: "this",
+				s: "accent underline",
+				href: "https://github.com/org/repo/blob/main/RESULTS.md",
+			},
+			{ t: " and " },
+			{
+				t: "https://example.com/doc",
+				s: "accent underline",
+				href: "https://example.com/doc",
+			},
+			{ t: ".\n> Broken <https://github.com/org/repo/benchmarks/bench…" },
+		]);
+	});
+
+	test("returns linkCount 0 for plain text without URLs", () => {
+		const res = linkifyOutput("just stdout\nline 2");
+		expect(res.linkCount).toBe(0);
+		expect(res.spans).toEqual([{ t: "just stdout\nline 2" }]);
 	});
 });
