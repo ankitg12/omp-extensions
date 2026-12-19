@@ -61,6 +61,22 @@ describe("extractLinks", () => {
 		]);
 	});
 
+	test("recovers OMP 120-byte truncated Slack permalinks and drops truncated non-Slack URLs", () => {
+		const sample = [
+			"### Result 2 of 2",
+			"Channel: #discuss-inference (ID: C07GK91P54L)",
+			"From: Niko Nyrhila <Niko.Nyrhila@amd.com> (ID: U080UNTDL5C)",
+			"Permalink: [link](https://amd.enterprise.slack.com/archives/C07GK91P54L/p1770378378533189?thread_ts=1770378378.533189…",
+			"> <https://github.com/RegularJoe-CEO/flash-attention/blob/96e71060c2fa747b71de4827b010a878e7f76d66/benchmarks/bench…",
+		].join("\n");
+		expect(extractLinks(sample)).toEqual([
+			{
+				url: "https://amd.enterprise.slack.com/archives/C07GK91P54L/p1770378378533189",
+				label: "#discuss-inference · Niko",
+			},
+		]);
+	});
+
 	test("returns empty array when no URLs are present", () => {
 		expect(extractLinks("plain bash output without links")).toEqual([]);
 	});

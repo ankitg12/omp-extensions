@@ -7,7 +7,7 @@ const MARKDOWN_LINK_RE = /\[([^\]\n]{1,120})\]\((https?:\/\/[^\s)<>]+)\)/g;
 const BARE_URL_RE = /https?:\/\/[^\s"'<>()[\]{}|^`]+/g;
 const SLACK_RESULT_CHANNEL_RE = /^Channel:\s*(#\S+|[^\n(]+?)(?:\s*\(ID:\s*[A-Z0-9]+\))?\s*$/;
 const SLACK_RESULT_FROM_RE = /^From:\s*([^\n<(]+?)(?:\s*<[^>]+>)?(?:\s*\(ID:\s*[A-Z0-9]+\))?\s*$/;
-const SLACK_PERMALINK_RE = /^Permalink:\s*(?:\[[^\]]*\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/\S+))\s*$/;
+const SLACK_PERMALINK_RE = /^Permalink:\s*(?:\[[^\]]*\]\()?(https?:\/\/[^\s)…]+)(…|\))?\s*$/;
 
 export function cleanUrl(raw: string): string {
 	return raw
@@ -15,6 +15,13 @@ export function cleanUrl(raw: string): string {
 		.replace(/[)\]}]+$/, "")
 		.replace(/['"]+$/, "")
 		.replace(/>$/, "");
+}
+
+function normalizeTruncatedSlackUrl(url: string, wasTruncated: boolean): string {
+	if (!wasTruncated) return url;
+	// If OMP truncated a Slack permalink mid-query (?thread_ts=…), keep the valid message URL.
+	const slackArchive = /^(https?:\/\/[^/]+\.slack\.com\/archives\/[A-Z0-9]+\/p\d+)/.exec(url);
+	return slackArchive?.[1] ?? "";
 }
 
 function shortHostLabel(url: string): string {
@@ -51,8 +58,13 @@ export function extractLinks(text: string): ExtractedLink[] {
 	const seen = new Set<string>();
 	const links: ExtractedLink[] = [];
 	const push = (rawUrl: string, label?: string): void => {
+		if (rawUrl.endsWith("…")) {
+			const recovered = normalizeTruncatedSlackUrl(rawUrl.slice(0, -1), true);
+			if (!recovered) return;
+			rawUrl = recovered;
+		}
 		const url = cleanUrl(rawUrl);
-		if (url.length <= 10 || seen.has(url)) return;
+		if (url.length <= 10 || url.includes("…") || seen.has(url)) return;
 		seen.add(url);
 		const cleanLabel = label?.trim();
 		links.push({
@@ -82,7 +94,9 @@ export function extractLinks(text: string): ExtractedLink[] {
 		}
 		const permMatch = SLACK_PERMALINK_RE.exec(line);
 		if (permMatch) {
-			const url = permMatch[1] ?? permMatch[2];
+			const raw = permMatch[1];
+			const truncated = permMatch[2] === "…";
+			const url = raw ? normalizeTruncatedSlackUrl(raw, truncated) : "";
 			if (url) {
 				const parts = [currentChannel, currentFrom ? firstName(currentFrom) : undefined].filter(Boolean);
 				push(url, parts.length > 0 ? parts.join(" · ") : undefined);

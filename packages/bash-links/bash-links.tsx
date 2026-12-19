@@ -8,9 +8,30 @@ interface LinkSpan {
 	readonly href?: string;
 }
 
-const WIDGET_KEY = "bash-links";
+const MESSAGE_TYPE = "bash-links";
+const SUPPORTED_TOOLS: Record<string, true> = { bash: true, eval: true };
 const DEFAULT_MAX_LINKS = 8;
 const EXPANDED_MAX_LINKS = 25;
+
+function linksFromDetails(details: unknown): ExtractedLink[] {
+	if (!details || typeof details !== "object" || !("links" in details)) return [];
+	const raw = details.links;
+	if (!Array.isArray(raw)) return [];
+	const result: ExtractedLink[] = [];
+	for (const item of raw) {
+		if (
+			item &&
+			typeof item === "object" &&
+			"url" in item &&
+			typeof item.url === "string" &&
+			"label" in item &&
+			typeof item.label === "string"
+		) {
+			result.push({ url: item.url, label: item.label });
+		}
+	}
+	return result;
+}
 
 function textFromContent(content: unknown): string {
 	if (!Array.isArray(content)) return "";
@@ -40,7 +61,7 @@ function buildSpans(links: readonly ExtractedLink[], maxLinks: number): LinkSpan
 	});
 	const hidden = links.length - visible.length;
 	if (hidden > 0) {
-		spans.push({ t: `  (+${hidden} more: /links)`, s: "dim" });
+		spans.push({ t: `  (+${hidden} more: Ctrl+O or /links)`, s: "dim" });
 	}
 	return spans;
 }
@@ -48,84 +69,83 @@ function buildSpans(links: readonly ExtractedLink[], maxLinks: number): LinkSpan
 export default function bashLinksExtension(pi: ExtensionAPI) {
 	pi.setLabel("bash-links");
 
-	let latestLinks: ExtractedLink[] = [];
-	let showAll = false;
-	let resetOnNextBash = false;
+	let turnLinks: ExtractedLink[] = [];
+	let lastLinks: ExtractedLink[] = [];
 
-	const renderWidget = (ctx: ExtensionContext): void => {
-		if (!ctx.hasUI) return;
-		if (latestLinks.length === 0) {
-			ctx.ui.setWidget(WIDGET_KEY, undefined);
-			return;
-		}
-		const snapshot = [...latestLinks];
-		const limit = showAll ? EXPANDED_MAX_LINKS : DEFAULT_MAX_LINKS;
-		ctx.ui.setWidget(
-			WIDGET_KEY,
-			() => <text spans={buildSpans(snapshot, limit)} wrap="word" />,
-			{ placement: "aboveEditor" },
-		);
+	pi.registerMessageRenderer(MESSAGE_TYPE, (message, { expanded }) => {
+		const links = linksFromDetails(message.details);
+		if (links.length === 0) return undefined;
+		const limit = expanded ? EXPANDED_MAX_LINKS : DEFAULT_MAX_LINKS;
+		return <text spans={buildSpans(links, limit)} wrap="word" />;
+	});
+
+	const emitInlineLinks = (links: readonly ExtractedLink[], showAll = false): void => {
+		if (links.length === 0) return;
+		const slice = showAll ? links.slice(0, EXPANDED_MAX_LINKS) : [...links];
+		pi.sendMessage({
+			customType: MESSAGE_TYPE,
+			content: "",
+			display: true,
+			excludeFromContext: true,
+			details: { links: slice },
+		});
 	};
 
-	const clearAll = (ctx: ExtensionContext): void => {
-		latestLinks = [];
-		showAll = false;
-		resetOnNextBash = false;
-		if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
+	const resetState = (ctx: ExtensionContext): void => {
+		turnLinks = [];
+		lastLinks = [];
+		// Clear any legacy aboveEditor widget left over from an earlier version before /reload.
+		if (ctx.hasUI) ctx.ui.setWidget(MESSAGE_TYPE, undefined);
 	};
 
 	pi.on("session_start", (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
-		clearAll(ctx);
+		resetState(ctx);
 	});
 
 	pi.on("session_switch", (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
-		clearAll(ctx);
+		resetState(ctx);
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
-		resetOnNextBash = true;
+		turnLinks = [];
 	});
 
 	pi.on("tool_result", (event, ctx) => {
 		if (ctx.agent?.kind === "sub") return;
-		if (event.toolName !== "bash") return;
+		if (!SUPPORTED_TOOLS[event.toolName]) return;
+
 		const text = textFromContent(event.content);
 		const found = extractLinks(text);
 		if (found.length === 0) return;
 
-		if (resetOnNextBash) {
-			latestLinks = [];
-			showAll = false;
-			resetOnNextBash = false;
-		}
-
-		const seen = new Set(latestLinks.map(item => item.url));
+		const seen = new Set(turnLinks.map(item => item.url));
 		for (const item of found) {
 			if (!seen.has(item.url)) {
 				seen.add(item.url);
-				latestLinks.push(item);
+				turnLinks.push(item);
 			}
 		}
-		renderWidget(ctx);
+	});
+
+	pi.on("agent_end", (_event, ctx) => {
+		if (ctx.agent?.kind === "sub") return;
+		if (turnLinks.length === 0) return;
+		lastLinks = [...turnLinks];
+		turnLinks = [];
+		emitInlineLinks(lastLinks);
 	});
 
 	pi.registerCommand("links", {
-		description: "Show all or clear clickable links from recent Bash output (/links [clear])",
-		handler: async (args, ctx) => {
-			const trimmed = (args ?? "").trim().toLowerCase();
-			if (trimmed === "clear" || trimmed === "off") {
-				clearAll(ctx);
+		description: "Print clickable links from the latest bash/eval output inline",
+		handler: async (_args, ctx) => {
+			if (lastLinks.length === 0) {
+				ctx.ui.notify("No links captured from bash/eval output yet.", "info");
 				return;
 			}
-			if (latestLinks.length === 0) {
-				ctx.ui.notify("No links captured from Bash output yet.", "info");
-				return;
-			}
-			showAll = !showAll;
-			renderWidget(ctx);
+			emitInlineLinks(lastLinks, true);
 		},
 	});
 }
